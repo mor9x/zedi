@@ -502,6 +502,11 @@ pub struct GitSettings {
     ///
     /// Default: true
     pub show_stage_restore_buttons: bool,
+    /// Whether clicking a change in the gutter shows its original text in a
+    /// popup instead of expanding the removed lines inline.
+    ///
+    /// Default: false
+    pub hunk_popup: bool,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory. When the resolved directory is outside the project
     /// root, the project's directory name is automatically appended so that
@@ -801,6 +806,7 @@ impl Settings for ProjectSettings {
             diff_base: git.diff_base.unwrap_or_default(),
             path_style: git.path_style.unwrap().into(),
             show_stage_restore_buttons: git.show_stage_restore_buttons.unwrap_or(true),
+            hunk_popup: git.hunk_popup.unwrap(),
             worktree_directory: git
                 .worktree_directory
                 .clone()

@@ -473,6 +473,9 @@
   //
   // 1. Open the results in a multibuffer: `multi_buffer` (default)
   // 2. Open the results in a filterable picker: `picker`
+  // 3. Open the results in a compact list at the cursor, one row per result: `popup`
+  // 4. Open the results in the pane to the right, reusing it for later searches;
+  //    `enter` opens a result in the original pane, `escape` closes the results: `adjacent_pane`
   "lsp_results_location": "multi_buffer",
   // Which level to use to filter out diagnostics displayed in the editor.
   //
@@ -768,6 +771,10 @@
     // The width of the git diff hunk indicators in the gutter.
     // Use "default" to scale with font size, or {"custom": <pixels>} for a fixed width.
     "git_gutter_width": "default",
+    // Whether to lay the gutter out like JetBrains IDEs: breakpoints sit on the
+    // line numbers and clicking a line number toggles one, and the git diff
+    // indicators sit next to the code, away from them.
+    "jetbrains_layout": false,
   },
   "indent_guides": {
     // Whether to show indent guides in the editor.
@@ -1733,9 +1740,9 @@
   // Control what info is collected by Zed.
   "telemetry": {
     // Send debug info like crash reports.
-    "diagnostics": true,
+    "diagnostics": false,
     // Send anonymized usage data like what languages you're using Zed with.
-    "metrics": true,
+    "metrics": false,
     // Allow sending requests to Anthropic models that cannot be offered with
     // Zero Data Retention
     "anthropic_retention": false,
@@ -1746,7 +1753,8 @@
   "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
-  "auto_update": true,
+  // Zedi: off, since an update would replace this build with official Zed.
+  "auto_update": false,
   // How to render LSP `textDocument/documentColor` colors in the editor.
   //
   // Possible values:
@@ -1923,6 +1931,10 @@
     "path_style": "file_name_first",
     // Whether to show the stage and restore buttons on diff hunks.
     "show_stage_restore_buttons": true,
+    // Whether clicking a change in the gutter shows its original text in a popup,
+    // with buttons to move between changes, roll it back or copy it, instead of
+    // expanding the removed lines inline.
+    "hunk_popup": false,
     // Directory where git worktrees are created, relative to the repository
     // working directory.
     //

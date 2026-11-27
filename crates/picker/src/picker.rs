@@ -143,6 +143,12 @@ pub struct Picker<D: PickerDelegate> {
     presentation: Presentation,
     /// Bounds tracking for the picker container (for aside positioning)
     picker_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the whole picker was last drawn, which resizing keeps in the window.
+    drawn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where a resize handle was last pressed, which a resize is measured
+    /// from. The drag may start in a later frame than the press, whose handles
+    /// share it.
+    resize_pressed_at: Rc<Cell<gpui::Point<Pixels>>>,
     /// Bounds tracking for items (for aside positioning) - maps item index to bounds
     item_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     shape_loaded_from_persistence: bool,
@@ -150,6 +156,15 @@ pub struct Picker<D: PickerDelegate> {
     /// picker open while that menu has focus.
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     reopenable: bool,
+    /// See [`Picker::fit_results_to_content`].
+    fit_results_to_content: bool,
+    /// See [`Picker::positioned_by_owner`].
+    positioned_by_owner: bool,
+    /// See [`Picker::set_pinned_to_bottom`].
+    pinned_to_bottom: bool,
+    /// How far finished resizes moved the picker's center, for an owner that
+    /// positions the picker (see [`Picker::horizontal_shift`]).
+    horizontal_shift: Pixels,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -208,6 +223,11 @@ pub trait PickerDelegate: Sized + 'static {
     }
     fn select_on_hover(&self) -> bool {
         true
+    }
+    /// Whether clicking an item only selects it, leaving a double click (or
+    /// confirm) to open it, so the preview can show an item before it's opened.
+    fn confirm_on_double_click(&self) -> bool {
+        false
     }
 
     // Allows binding some optional effect to when the selection changes.
@@ -640,10 +660,16 @@ impl<D: PickerDelegate> Picker<D> {
                 resizable: has_preview,
             },
             picker_bounds: Rc::new(Cell::new(None)),
+            drawn_bounds: Rc::new(Cell::new(None)),
+            resize_pressed_at: Rc::default(),
             item_bounds: Rc::new(RefCell::new(HashMap::default())),
             size_bounds,
             actions_menu_handle: PopoverMenuHandle::default(),
             reopenable: true,
+            fit_results_to_content: false,
+            positioned_by_owner: false,
+            pinned_to_bottom: false,
+            horizontal_shift: Pixels::ZERO,
         };
         // give delegate the initial preview layout
         this.delegate
@@ -722,6 +748,48 @@ impl<D: PickerDelegate> Picker<D> {
         self.preview
             .as_ref()
             .is_some_and(|preview| preview.layout != preview::Layout::Hidden)
+            && !self.results_fit_content()
+    }
+
+    /// Whether the results above a preview shrink to fit their content (see
+    /// [`Self::fit_results_to_content`]).
+    fn results_fit_content(&self) -> bool {
+        self.fit_results_to_content && self.preview_layout() == Some(preview::Layout::Below)
+    }
+
+    /// With the preview below, makes the results only as tall as their
+    /// content, up to the height the picker's shape leaves them, so a few
+    /// results don't sit above an empty list. Dragging the picker's outer edge
+    /// then resizes the preview, and dragging the divider caps the results.
+    pub fn fit_results_to_content(mut self) -> Self {
+        self.fit_results_to_content = true;
+        // The results can be shorter than the usual minimum, down to a row.
+        self.size_bounds.min_results.height = rems(6.);
+        self
+    }
+
+    /// For a picker its owner positions, like a popup anchored to some text: a
+    /// resize keeps the edges the user doesn't drag in place only if the owner
+    /// moves the picker by [`Self::horizontal_shift`], rather than the picker
+    /// shifting itself and centering again once the drag ends.
+    pub fn positioned_by_owner(mut self) -> Self {
+        self.positioned_by_owner = true;
+        self
+    }
+
+    /// For a picker its owner anchors by its bottom edge: the resize handles
+    /// move to the top edge, the one that can move.
+    pub fn set_pinned_to_bottom(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.pinned_to_bottom != pinned {
+            self.pinned_to_bottom = pinned;
+            cx.notify();
+        }
+    }
+
+    /// How far resizing has moved the picker's center from where its owner
+    /// placed it, see [`Self::positioned_by_owner`].
+    pub fn horizontal_shift(&self, window: &Window) -> Pixels {
+        self.horizontal_shift + self.shape.horizontal_offset(window)
     }
 
     pub fn show_scrollbar(mut self, show_scrollbar: bool) -> Self {
@@ -1136,6 +1204,7 @@ impl<D: PickerDelegate> Picker<D> {
         &mut self,
         ix: usize,
         secondary: bool,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1148,6 +1217,8 @@ impl<D: PickerDelegate> Picker<D> {
         if self.delegate.supports_multi_select() && (secondary || self.select_instead_of_open) {
             self.select_instead_of_open = true;
             self.delegate.toggle_item_selected(ix, window, cx);
+            cx.notify();
+        } else if click_count < 2 && self.delegate.confirm_on_double_click() {
             cx.notify();
         } else {
             self.do_confirm(secondary, window, cx);
@@ -1428,7 +1499,13 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                this.handle_click(
+                    ix,
+                    event.modifiers().secondary(cx),
+                    event.click_count(),
+                    window,
+                    cx,
+                )
             }))
             // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
             // and produces right mouse button events. This matches platforms norms
@@ -1439,7 +1516,7 @@ impl<D: PickerDelegate> Picker<D> {
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     // We specifically want to use the platform key here, as
                     // ctrl will already be held down for the tab switcher.
-                    this.handle_click(ix, event.modifiers.platform, window, cx)
+                    this.handle_click(ix, event.modifiers.platform, 1, window, cx)
                 }),
             )
             .when(self.delegate.select_on_hover(), |this| {
@@ -1583,6 +1660,91 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
+    /// Opens the preview in `layout` the first time this picker is used, at
+    /// `width` × `height` with the preview taking `preview_fraction` of the
+    /// viewport. After that, the layout and size the user last left it at are
+    /// restored instead.
+    pub fn default_preview_layout(
+        mut self,
+        layout: preview::Layout,
+        width: Rems,
+        height: Rems,
+        preview_fraction: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let has_chosen_layout = persistence::load_last_preview_layout(D::name(), cx)
+            .log_err()
+            .flatten()
+            .is_some();
+        if !has_chosen_layout {
+            self.set_preview_layout(layout, window, cx);
+        }
+        let current_layout = self.preview_layout().unwrap_or(preview::Layout::Hidden);
+        let has_saved_size = persistence::try_load_shape(D::name(), current_layout, cx)
+            .log_err()
+            .flatten()
+            .is_some();
+        let default_shape = shape::Centered {
+            width: RelativeWidth::rems(width),
+            height: shape::RelativeHeight::rems(height),
+            preview_size: shape::ViewportFraction::fraction(preview_fraction),
+        };
+        // Double-clicking a resize handle returns to this size too.
+        self.default_shape = default_shape;
+        if current_layout != preview::Layout::Hidden && !has_saved_size {
+            self.shape = shape::Shape::HorizontallyCentered(default_shape);
+        }
+        self
+    }
+
+    /// The size the picker renders at with its current shape and preview
+    /// layout. A picker that shrinks to fit its content is as tall as it was
+    /// last drawn, or as its shape allows before then.
+    pub fn rendered_size(&self, window: &Window) -> gpui::Size<Pixels> {
+        let bounds = self.shape.clamped_position_and_size(
+            self.preview_layout_rendered(window),
+            &self.size_bounds,
+            window,
+        );
+        let mut height = bounds.bottom - bounds.top;
+        if !self.fill_height()
+            && let Some(results) = self.picker_bounds.get()
+        {
+            height = results.size.height;
+            if self.results_fit_content() {
+                height += bounds.preview;
+            }
+        }
+        gpui::size(bounds.right - bounds.left, height)
+    }
+
+    /// The height the results were last drawn at, when they shrink to fit
+    /// their content.
+    fn fitted_results_height(&self, window: &Window) -> Option<Pixels> {
+        if !self.results_fit_content() {
+            return None;
+        }
+        Some(
+            self.picker_bounds
+                .get()
+                .map(|results| results.size.height)
+                .unwrap_or_else(|| {
+                    self.shape.results_height(
+                        preview::Layout::Below,
+                        &self.size_bounds,
+                        window,
+                    )
+                }),
+        )
+    }
+
+    /// Where the item at `ix` was last drawn.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn item_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.item_bounds.borrow().get(&ix).copied()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn results_width(&self, window: &Window) -> gpui::Pixels {
         let layout = self
@@ -1642,7 +1804,11 @@ impl<D: PickerDelegate> Picker<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use crate::render::window_controls;
+    use gpui::{
+        Entity, Modifiers, MouseDownEvent, MouseMoveEvent, PlatformInput, Point, TestAppContext,
+        VisualTestContext, point, px,
+    };
     use std::cell::Cell;
     use std::sync::Mutex;
 
@@ -1655,6 +1821,7 @@ mod tests {
         supports_multi_select: bool,
         selected_items: Vec<usize>,
         multi_confirmed: Rc<Cell<Option<Vec<usize>>>>,
+        confirm_on_double_click: bool,
     }
 
     impl TestDelegate {
@@ -1668,6 +1835,7 @@ mod tests {
                 supports_multi_select: false,
                 selected_items: Vec::new(),
                 multi_confirmed: Rc::new(Cell::new(None)),
+                confirm_on_double_click: false,
             }
         }
 
@@ -1708,6 +1876,10 @@ mod tests {
             _cx: &mut Context<Picker<Self>>,
         ) -> bool {
             self.items.get(ix).copied().unwrap_or(false)
+        }
+
+        fn confirm_on_double_click(&self) -> bool {
+            self.confirm_on_double_click
         }
 
         fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
@@ -1813,6 +1985,8 @@ mod tests {
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
+            // Saved sizes stay with each test.
+            cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
@@ -1883,7 +2057,7 @@ mod tests {
         });
 
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(1, false, window, cx);
+            picker.handle_click(1, false, 1, window, cx);
         });
         assert!(
             confirmed_index.get().is_none(),
@@ -1891,13 +2065,237 @@ mod tests {
         );
 
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(0, false, window, cx);
+            picker.handle_click(0, false, 1, window, cx);
         });
         assert_eq!(
             confirmed_index.get(),
             Some(0),
             "clicking a selectable item should confirm"
         );
+    }
+
+    #[gpui::test]
+    async fn test_click_only_selects_when_double_click_confirms(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let confirmed_index = Rc::new(Cell::new(None));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            let mut delegate = TestDelegate::new(vec![true, true, true]);
+            delegate.confirmed_index = confirmed_index.clone();
+            delegate.confirm_on_double_click = true;
+            Picker::uniform_list(delegate, window, cx)
+        });
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.handle_click(2, false, 1, window, cx);
+        });
+        picker.update(cx, |picker, _cx| {
+            assert_eq!(picker.delegate.selected_index(), 2);
+        });
+        assert!(
+            confirmed_index.get().is_none(),
+            "a click only selects the item"
+        );
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.handle_click(2, false, 2, window, cx);
+        });
+        assert_eq!(confirmed_index.get(), Some(2), "a double click opens it");
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// Shows a picker at its own size, the way a modal or popup does, rather
+    /// than stretched over the window like a window's root view. It is shown
+    /// away from the window's top edge, so it can be resized past it.
+    struct PickerHost {
+        picker: Entity<Picker<TestDelegate>>,
+        /// Shows the picker this far from the window's right edge, rather
+        /// than at its left edge.
+        right_gap: Option<Pixels>,
+    }
+
+    impl Render for PickerHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .items_start()
+                .pt(px(100.))
+                .when_some(self.right_gap, |this, gap| this.justify_end().pr(gap))
+                .child(self.picker.clone())
+        }
+    }
+
+    /// A picker with `items` and a preview below them, whose results fit
+    /// their content.
+    fn fitted_picker(
+        items: usize,
+        right_gap: Option<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Picker<TestDelegate>>, &mut VisualTestContext) {
+        init_test(cx);
+        let (host, cx) = cx.add_window_view(|window, cx| PickerHost {
+            picker: cx.new(|cx| {
+                Picker::uniform_list_with_preview(
+                    TestDelegate::new(vec![true; items]),
+                    Arc::new(TestPreview(Arc::default())),
+                    window,
+                    cx,
+                )
+                .fit_results_to_content()
+                .positioned_by_owner()
+            }),
+            right_gap,
+        });
+        let picker = host.read_with(cx, |host, _| host.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_preview_layout(preview::Layout::Below, window, cx);
+        });
+        draw(cx);
+        (picker, cx)
+    }
+
+    #[gpui::test]
+    async fn test_results_fit_their_content_above_the_preview(cx: &mut TestAppContext) {
+        let (picker, cx) = fitted_picker(2, None, cx);
+        picker.update_in(cx, |picker, window, _cx| {
+            let layout = preview::Layout::Below;
+            let shape_height = picker
+                .shape
+                .height(Some(layout), &picker.size_bounds, window);
+            let preview_height = picker
+                .shape
+                .preview_height(layout, &picker.size_bounds, window);
+            let height = picker.rendered_size(window).height;
+            assert!(
+                height < shape_height,
+                "two rows leave no empty space above the preview ({height:?} < {shape_height:?})"
+            );
+            assert!(height > preview_height, "the rows are still shown");
+        });
+
+        let (picker, cx) = fitted_picker(200, None, cx);
+        picker.update_in(cx, |picker, window, _cx| {
+            let shape_height = picker.shape.height(
+                Some(preview::Layout::Below),
+                &picker.size_bounds,
+                window,
+            );
+            let height = picker.rendered_size(window).height;
+            assert!(
+                (height - shape_height).abs() < px(1.),
+                "many rows fill the results ({height:?} = {shape_height:?})"
+            );
+        });
+    }
+
+    /// Drags the resize handle of `side` by `movement`. No frame is drawn
+    /// between pressing the handle and dragging it, as when events arrive
+    /// faster than frames.
+    fn drag_handle<S: window_controls::Side>(movement: Point<Pixels>, cx: &mut VisualTestContext) {
+        let handle = cx
+            .debug_bounds(std::any::type_name::<S>())
+            .expect("the resize handle is drawn");
+        let start = handle.center();
+        let end = start + movement;
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: start,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            for position in [start + movement / 2., end] {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+            }
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        draw(cx);
+    }
+
+    #[gpui::test]
+    async fn test_resizing_moves_only_the_dragged_edge(cx: &mut TestAppContext) {
+        let (picker, cx) = fitted_picker(2, Some(px(300.)), cx);
+        let size_before = picker.update_in(cx, |picker, window, _| picker.rendered_size(window));
+
+        drag_handle::<window_controls::Right>(point(px(80.), px(0.)), cx);
+        picker.update_in(cx, |picker, window, _| {
+            assert_eq!(picker.rendered_size(window).width, size_before.width + px(80.));
+            assert_eq!(
+                picker.horizontal_shift(window),
+                px(40.),
+                "the owner moves the center by half the growth, keeping the left edge"
+            );
+        });
+
+        drag_handle::<window_controls::Left>(point(px(-60.), px(0.)), cx);
+        picker.update_in(cx, |picker, window, _| {
+            assert_eq!(
+                picker.rendered_size(window).width,
+                size_before.width + px(140.)
+            );
+            assert_eq!(
+                picker.horizontal_shift(window),
+                px(10.),
+                "growing to the left moves the center back by half as much"
+            );
+        });
+
+        // Anchored by its bottom edge, the picker resizes from its top edge,
+        // growing the preview.
+        picker.update(cx, |picker, cx| picker.set_pinned_to_bottom(true, cx));
+        draw(cx);
+        assert!(
+            cx.debug_bounds(std::any::type_name::<window_controls::Bottom>())
+                .is_none()
+        );
+        let preview_before = picker.update_in(cx, |picker, window, _| {
+            picker
+                .shape
+                .preview_height(preview::Layout::Below, &picker.size_bounds, window)
+        });
+        let height_before = picker.update_in(cx, |picker, window, _| {
+            picker.rendered_size(window).height
+        });
+        drag_handle::<window_controls::Top>(point(px(0.), px(-50.)), cx);
+        picker.update_in(cx, |picker, window, _| {
+            let preview = picker.shape.preview_height(
+                preview::Layout::Below,
+                &picker.size_bounds,
+                window,
+            );
+            assert_eq!(preview, preview_before + px(50.));
+            assert_eq!(picker.rendered_size(window).height, height_before + px(50.));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_resizing_stops_at_the_window_edge(cx: &mut TestAppContext) {
+        let (picker, cx) = fitted_picker(2, Some(px(50.)), cx);
+        let width_before =
+            picker.update_in(cx, |picker, window, _| picker.rendered_size(window).width);
+
+        drag_handle::<window_controls::Right>(point(px(200.), px(0.)), cx);
+        picker.update_in(cx, |picker, window, _| {
+            assert_eq!(
+                picker.rendered_size(window).width,
+                width_before + px(42.),
+                "the right edge stops 8px from the window's edge, 50px from where it was"
+            );
+        });
     }
 
     #[gpui::test]
@@ -1977,7 +2375,7 @@ mod tests {
 
         // A plain click confirms just like in any picker.
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(1, false, window, cx);
+            picker.handle_click(1, false, 1, window, cx);
         });
         assert_eq!(confirmed_index.take(), Some(1));
         picker.update(cx, |picker, _cx| {
@@ -1987,7 +2385,7 @@ mod tests {
         // A secondary (cmd) click starts multi-select mode and toggles the
         // clicked item into the selection instead of confirming.
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(2, true, window, cx);
+            picker.handle_click(2, true, 1, window, cx);
         });
         assert_eq!(confirmed_index.take(), None, "cmd+click must not confirm");
         picker.update(cx, |picker, _cx| {
@@ -2000,7 +2398,7 @@ mod tests {
 
         // While the mode is on, plain clicks toggle items too.
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(0, false, window, cx);
+            picker.handle_click(0, false, 1, window, cx);
         });
         assert_eq!(
             confirmed_index.take(),
@@ -2019,7 +2417,7 @@ mod tests {
         });
         assert_eq!(multi_confirmed.take(), Some(vec![2, 0]));
         picker.update_in(cx, |picker, window, cx| {
-            picker.handle_click(1, false, window, cx);
+            picker.handle_click(1, false, 1, window, cx);
         });
         assert_eq!(
             confirmed_index.take(),
@@ -2083,7 +2481,7 @@ mod tests {
 
         picker.update_in(cx, |picker, window, cx| {
             picker.toggle_multi_select(&ToggleMultiSelect, window, cx);
-            picker.handle_click(0, false, window, cx);
+            picker.handle_click(0, false, 1, window, cx);
             picker.toggle_multi_select(&ToggleMultiSelect, window, cx);
         });
         picker.update(cx, |picker, _cx| {

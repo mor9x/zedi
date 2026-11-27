@@ -170,6 +170,7 @@ pub struct Gutter {
     pub bookmarks: bool,
     pub folds: bool,
     pub git_gutter_width: settings::GitGutterWidth,
+    pub jetbrains_layout: bool,
 }
 
 /// Forcefully enable or disable the scrollbar for each axis
@@ -296,6 +297,7 @@ impl Settings for EditorSettings {
                 breakpoints: gutter.breakpoints.unwrap(),
                 folds: gutter.folds.unwrap(),
                 git_gutter_width: gutter.git_gutter_width.unwrap(),
+                jetbrains_layout: gutter.jetbrains_layout.unwrap(),
             },
             scroll_beyond_last_line: editor.scroll_beyond_last_line.unwrap(),
             vertical_scroll_margin: editor.vertical_scroll_margin.unwrap() as f64,

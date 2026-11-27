@@ -13,7 +13,10 @@ use crate::{
     ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Preview, ToggleMultiSelect,
     head::Head,
     preview::Layout,
-    render::window_controls::{Bottom, Left, LeftCorner, Middle, Right, RightCorner},
+    render::window_controls::{
+        Bottom, Edge, FitContent, Left, LeftCorner, Middle, Right, RightCorner, Top, TopLeftCorner,
+        TopRightCorner,
+    },
 };
 use crate::{persistence, preview};
 use gpui::Action as _;
@@ -78,16 +81,45 @@ impl<D: PickerDelegate> Render for Picker<D> {
             .preview_layout_rendered(window)
             .unwrap_or(Layout::Hidden);
 
+        let drawn_bounds = self.drawn_bounds.clone();
         div()
             .relative()
             .child(content)
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| drawn_bounds.set(Some(bounds)),
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when(self.is_resizable(), |this| {
-                this.left(self.shape.horizontal_offset(window))
-                    .child(self.render_resize(Left, window, cx))
-                    .child(self.render_resize(Right(layout), window, cx))
-                    .child(self.render_resize(Bottom(layout), window, cx))
-                    .child(self.render_resize(LeftCorner(layout), window, cx))
-                    .child(self.render_resize(RightCorner(layout), window, cx))
+                let pinned_to_bottom = self.pinned_to_bottom;
+                let fit = self.results_fit_content();
+                this.when(!self.positioned_by_owner, |this| {
+                    this.left(self.shape.horizontal_offset(window))
+                })
+                .child(self.render_resize(Left { pinned_to_bottom }, window, cx))
+                .child(self.render_resize(
+                    Right {
+                        layout,
+                        pinned_to_bottom,
+                    },
+                    window,
+                    cx,
+                ))
+                .map(|this| {
+                    let edge = Edge { layout, fit };
+                    if pinned_to_bottom {
+                        this.child(self.render_resize(Top(edge), window, cx))
+                            .child(self.render_resize(TopLeftCorner(edge), window, cx))
+                            .child(self.render_resize(TopRightCorner(edge), window, cx))
+                    } else {
+                        this.child(self.render_resize(Bottom(edge), window, cx))
+                            .child(self.render_resize(LeftCorner(edge), window, cx))
+                            .child(self.render_resize(RightCorner(edge), window, cx))
+                    }
+                })
             })
     }
 }
@@ -162,17 +194,28 @@ impl<D: PickerDelegate> Picker<D> {
             key_context.add("with_preview");
         }
 
+        let fit_content = self.results_fit_content();
         let menu = v_flex()
             .key_context(key_context)
             .relative()
             .map(|this| {
-                self.shape.apply_results_size(
-                    self.preview_layout_rendered(window),
-                    &self.size_bounds,
-                    self.fill_height(),
-                    this,
-                    window,
-                )
+                if fit_content {
+                    let results = self.shape.results_position_and_size(
+                        Layout::Below,
+                        &self.size_bounds,
+                        window,
+                    );
+                    this.w(results.right - results.left)
+                        .max_h(results.bottom - results.top)
+                } else {
+                    self.shape.apply_results_size(
+                        self.preview_layout_rendered(window),
+                        &self.size_bounds,
+                        self.fill_height(),
+                        this,
+                        window,
+                    )
+                }
             })
             .child(
                 canvas(
@@ -225,11 +268,9 @@ impl<D: PickerDelegate> Picker<D> {
                         .flex_grow_1()
                         .min_h_0()
                         .when_some(
-                            self.shape.results_max_height(
-                                &self.size_bounds,
-                                self.fill_height(),
-                                window,
-                            ),
+                            self.shape
+                                .results_max_height(&self.size_bounds, self.fill_height(), window)
+                                .filter(|_| !fit_content),
                             |this, max_height| this.max_h(max_height),
                         )
                         .overflow_hidden()
@@ -345,20 +386,29 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Results that fit their content cap their own height, and the
+        // picker's height follows.
+        let fixed_height = !self.results_fit_content();
         h_flex()
             .relative()
             .child(
                 v_flex()
-                    .h(self
-                        .shape
-                        .height(Some(preview::Layout::Below), &self.size_bounds, window))
+                    .when(fixed_height, |this| {
+                        this.h(self.shape.height(
+                            Some(preview::Layout::Below),
+                            &self.size_bounds,
+                            window,
+                        ))
+                    })
                     .child(
                         div()
-                            .h(self.shape.results_height(
-                                preview::Layout::Below,
-                                &self.size_bounds,
-                                window,
-                            ))
+                            .when(fixed_height, |this| {
+                                this.h(self.shape.results_height(
+                                    preview::Layout::Below,
+                                    &self.size_bounds,
+                                    window,
+                                ))
+                            })
                             .overflow_hidden()
                             .child(self.render_results(window, cx)),
                     )
@@ -375,8 +425,14 @@ impl<D: PickerDelegate> Picker<D> {
                     ),
             )
             .when(self.is_resizable(), |this| {
+                let fit = self
+                    .fitted_results_height(window)
+                    .map(|results_height| FitContent {
+                        results_height,
+                        pinned_to_bottom: self.pinned_to_bottom,
+                    });
                 this.child(self.render_resize(
-                    window_controls::Middle(preview::Layout::Below),
+                    window_controls::Middle(preview::Layout::Below, fit),
                     window,
                     cx,
                 ))
@@ -423,7 +479,7 @@ impl<D: PickerDelegate> Picker<D> {
                     ),
             )
             .when(self.is_resizable(), |this| {
-                this.child(self.render_resize(Middle(Layout::Right), window, cx))
+                this.child(self.render_resize(Middle(Layout::Right, None), window, cx))
             })
     }
 
@@ -435,6 +491,7 @@ impl<D: PickerDelegate> Picker<D> {
         if let Shape::Resizing(pos) = self.shape
             && !cx.has_active_drag()
         {
+            self.horizontal_shift += self.shape.horizontal_offset(window);
             let centered =
                 Shape::centered_and_relative(pos, self.preview_layout_rendered(window), window);
             persistence::store_shape_for_this_layout(

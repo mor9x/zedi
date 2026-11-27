@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Builds Zedi.app from this checkout and installs it into /Applications.
+#
+# Zedi is this fork's renamed Zed. It keeps its own settings (~/.config/zedi),
+# data (~/Library/Application Support/Zedi), CLI (`zedi`) and URL scheme
+# (`zedi://`), so it runs side by side with the official Zed.
+#
+# Compared to script/bundle-mac, this leaves out what only official releases
+# need: signing with Zed's certificate, notarization, the provisioning profile,
+# the bundled git binary (Zedi uses the system git), remote_server, Sentry
+# uploads and the DMG.
+#
+# Usage: script/bundle-zedi [--no-install]
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+install=true
+if [[ "${1:-}" == "--no-install" ]]; then
+    install=false
+fi
+
+channel=$(<crates/zed/RELEASE_CHANNEL)
+if [[ "$channel" != "stable" ]]; then
+    echo "crates/zed/RELEASE_CHANNEL must be \"stable\" for Zedi, found \"$channel\"" >&2
+    exit 1
+fi
+
+if [[ "$(cargo bundle --help 2>&1 | head -n 1 || true)" != "cargo-bundle v0.6.1-zed" ]]; then
+    cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
+fi
+
+# The license attribution page is embedded into the binary at compile time.
+if [[ ! -f assets/licenses.md ]]; then
+    script/generate-licenses
+fi
+
+echo "Compiling zed and cli"
+cargo build --release --package zed --package cli
+
+echo "Creating application bundle"
+manifest=crates/zed/Cargo.toml
+cp "$manifest" "$manifest.zedi-backup"
+trap 'mv -f "$manifest.zedi-backup" "$manifest"' EXIT
+# The main binary is `zedi`, so cargo-bundle reads its per-binary section.
+sed -i '' "s/package.metadata.bundle-${channel}/package.metadata.bundle.bin.zedi/" "$manifest"
+app_path=$(cd crates/zed && CARGO_BUNDLE_SKIP_BUILD=true cargo bundle --release --bin zedi --select-workspace-root | xargs)
+mv -f "$manifest.zedi-backup" "$manifest"
+trap - EXIT
+echo "Bundled $app_path"
+
+# DocumentTypes.plist references the "Document" icon.
+if [[ -f crates/zed/resources/Document.icns ]]; then
+    cp crates/zed/resources/Document.icns "$app_path/Contents/Resources/Document.icns"
+fi
+
+cp target/release/zedi "$app_path/Contents/MacOS/zedi"
+cp target/release/cli "$app_path/Contents/MacOS/cli"
+# Debug info stays in target/release; the app only needs the stripped binaries.
+strip -x "$app_path/Contents/MacOS/zedi" "$app_path/Contents/MacOS/cli"
+
+# Ad-hoc signature with Zed's entitlements, minus associated domains, which
+# require Zed's Apple team.
+entitlements="$app_path/Contents/Resources/zed.entitlements"
+sed '/com.apple.developer.associated-domains/,+1d' crates/zed/resources/zed.entitlements > "$entitlements"
+codesign --force --deep --entitlements "$entitlements" --sign - "$app_path"
+
+if [[ "$install" == true ]]; then
+    bundle_name=$(basename "$app_path")
+    rm -rf "/Applications/$bundle_name"
+    mv "$app_path" "/Applications/$bundle_name"
+    echo "Installed /Applications/$bundle_name"
+else
+    echo "Created $app_path"
+fi

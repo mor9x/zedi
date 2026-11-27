@@ -683,6 +683,12 @@ pub struct GitSettings {
     ///
     /// Default: true
     pub show_stage_restore_buttons: Option<bool>,
+    /// Whether clicking a change in the gutter shows its original text in a
+    /// popup, with buttons to move between changes, roll it back or copy it,
+    /// instead of expanding the removed lines inline.
+    ///
+    /// Default: false
+    pub hunk_popup: Option<bool>,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory.
     ///

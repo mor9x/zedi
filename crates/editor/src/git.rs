@@ -1,4 +1,5 @@
 pub(super) mod blame;
+pub(super) mod hunk_popup;
 
 use super::*;
 use ::git::{

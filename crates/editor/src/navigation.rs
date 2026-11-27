@@ -1367,6 +1367,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Navigated>>> {
         let always_open_multibuffer = action.always_open_multibuffer;
+        let open_results_in = action.open_results_in;
         let selection = self.selections.newest_anchor();
         let multi_buffer = self.buffer.read(cx);
         let multi_buffer_snapshot = multi_buffer.snapshot(cx);
@@ -1519,6 +1520,9 @@ impl Editor {
                 };
                 let allow_preview = PreviewTabsSettings::get_global(cx)
                     .enable_preview_multibuffer_from_code_navigation;
+                let in_results_pane = open_results_in
+                    .unwrap_or_else(|| EditorSettings::get_global(cx).lsp_results_location)
+                    == OpenResultsIn::AdjacentPane;
                 Self::open_locations_in_multibuffer(
                     workspace,
                     locations,
@@ -1526,6 +1530,7 @@ impl Editor {
                     false,
                     allow_preview,
                     MultibufferSelectionMode::First,
+                    in_results_pane,
                     window,
                     cx,
                 );
@@ -1813,6 +1818,9 @@ impl Editor {
                     .update_in(cx, |workspace, window, cx| {
                         let allow_preview = PreviewTabsSettings::get_global(cx)
                             .enable_preview_multibuffer_from_code_navigation;
+                        let in_results_pane = !split
+                            && EditorSettings::get_global(cx).lsp_results_location
+                                == OpenResultsIn::AdjacentPane;
                         if let Some((target_editor, target_pane)) =
                             Self::open_locations_in_multibuffer(
                                 workspace,
@@ -1821,6 +1829,7 @@ impl Editor {
                                 split,
                                 allow_preview,
                                 MultibufferSelectionMode::First,
+                                in_results_pane,
                                 window,
                                 cx,
                             )
@@ -2195,6 +2204,7 @@ impl Editor {
         split: bool,
         allow_preview: bool,
         multibuffer_selection_mode: MultibufferSelectionMode,
+        in_results_pane: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Option<(Entity<Editor>, Entity<Pane>)> {
@@ -2239,7 +2249,45 @@ impl Editor {
 
             multibuffer.with_title(title)
         });
-        let existing = workspace.active_pane().update(cx, |pane, cx| {
+        // With `OpenResultsIn::AdjacentPane`, results go to a dedicated pane on the
+        // right. Searching again from inside that pane reuses it and keeps
+        // pointing back at the pane the first search started from.
+        let mut results_origin_pane = None;
+        let pane = if in_results_pane {
+            let origin_of_active_results = workspace
+                .active_item_as::<Editor>(cx)
+                .and_then(|editor| editor.read(cx).lsp_results_origin_pane.clone())
+                .filter(|origin| origin.upgrade().is_some());
+            if let Some(origin) = origin_of_active_results {
+                results_origin_pane = Some(origin);
+                workspace.active_pane().clone()
+            } else {
+                let active_pane = workspace.active_pane().clone();
+                results_origin_pane = Some(active_pane.downgrade());
+                // Behave like a single results tool window: reuse the pane that
+                // already shows results, wherever the new search started.
+                let existing_results_pane = workspace
+                    .panes()
+                    .iter()
+                    .filter(|pane| **pane != active_pane)
+                    .find(|pane| {
+                        pane.read(cx).items().any(|item| {
+                            item.downcast::<Editor>().is_some_and(|editor| {
+                                editor.read(cx).lsp_results_origin_pane.is_some()
+                            })
+                        })
+                    })
+                    .cloned();
+                existing_results_pane.unwrap_or_else(|| workspace.adjacent_pane(window, cx))
+            }
+        } else if split {
+            workspace.adjacent_pane(window, cx)
+        } else {
+            workspace.active_pane().clone()
+        };
+        let allow_preview = allow_preview && !in_results_pane;
+
+        let existing = pane.update(cx, |pane, cx| {
             pane.items()
                 .filter_map(|item| item.downcast::<Editor>())
                 .find(|editor| {
@@ -2266,6 +2314,12 @@ impl Editor {
                 editor
             })
         });
+        if let Some(origin) = results_origin_pane {
+            editor.update(cx, |editor, cx| {
+                editor.lsp_results_origin_pane = Some(origin);
+                cx.notify();
+            });
+        }
         editor.update(cx, |editor, cx| match multibuffer_selection_mode {
             MultibufferSelectionMode::First => {
                 if let Some(first_range) = ranges.first() {
@@ -2300,13 +2354,8 @@ impl Editor {
         });
 
         let item = Box::new(editor.clone());
-
-        let pane = if split {
-            workspace.adjacent_pane(window, cx)
-        } else {
-            workspace.active_pane().clone()
-        };
-        let activate_pane = split;
+        let new_item_id = item.item_id();
+        let activate_pane = split || in_results_pane;
 
         let mut destination_index = None;
         pane.update(cx, |pane, cx| {
@@ -2323,6 +2372,28 @@ impl Editor {
             }
             pane.add_item(item, activate_pane, true, destination_index, window, cx);
         });
+
+        if in_results_pane {
+            // Replace earlier results instead of accumulating tabs. Results whose
+            // unsaved edits exist nowhere else are left open so nothing is lost.
+            let stale_results = pane
+                .read(cx)
+                .items()
+                .filter(|item| item.item_id() != new_item_id)
+                .filter(|item| {
+                    item.downcast::<Editor>()
+                        .is_some_and(|editor| editor.read(cx).lsp_results_origin_pane.is_some())
+                })
+                .filter(|item| Pane::skip_save_on_close(item.as_ref(), workspace, cx))
+                .map(|item| item.item_id())
+                .collect::<Vec<_>>();
+            pane.update(cx, |pane, cx| {
+                for item_id in stale_results {
+                    pane.close_item_by_id(item_id, workspace::SaveIntent::Skip, window, cx)
+                        .detach_and_log_err(cx);
+                }
+            });
+        }
 
         Some((editor, pane))
     }
@@ -2445,7 +2516,7 @@ impl Editor {
         })
     }
 
-    fn compute_target_location(
+    pub(crate) fn compute_target_location(
         &self,
         lsp_location: lsp::Location,
         server_id: LanguageServerId,

@@ -371,6 +371,7 @@ impl VsCodeSettings {
                 _ => None,
             }),
             git_gutter_width: None,
+            jetbrains_layout: None,
         })
     }
 

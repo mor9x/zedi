@@ -29,6 +29,17 @@ impl Editor {
         self.text_style_refinement = Some(style);
     }
 
+    /// Paints the editor, gutter included, in `color` rather than the theme's
+    /// editor background, e.g. to set a preview apart from the editors around it.
+    pub fn set_background_color(
+        &mut self,
+        color: fn(&ThemeColors) -> Hsla,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_color = Some(color);
+        cx.notify();
+    }
+
     /// called by the Element so we know what style we were most recently rendered with.
     pub fn set_style(&mut self, style: EditorStyle, window: &mut Window, cx: &mut Context<Self>) {
         // We intentionally do not inform the display map about the minimap style

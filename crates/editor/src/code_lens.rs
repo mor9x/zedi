@@ -13,10 +13,11 @@ use text::ToOffset as _;
 use ui::{Context, Window, div, prelude::*};
 
 use crate::{
-    Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind, SelectionEffects,
+    Bias, Editor, EditorSettings, GotoDefinitionKind, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind,
+    OpenResultsIn, SelectionEffects,
     actions::ToggleCodeLens,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, RenderBlock},
-    hover_links::HoverLink,
+    hover_links::{DefinitionLocations, HoverLink, OpenDefinitionLocations},
     runnables::RunnableTaskStatus,
 };
 
@@ -199,6 +200,14 @@ fn try_show_references(
 
     let server_id = action.server_id;
     let nav_entry = editor.navigation_entry(editor.selections.newest_anchor().head(), cx);
+    if matches!(
+        <EditorSettings as settings::Settings>::get_global(cx).lsp_results_location,
+        OpenResultsIn::Picker | OpenResultsIn::Popup
+    ) && editor.workspace().is_some()
+    {
+        show_locations_in_picker(arguments, action, locations, nav_entry, editor, window, cx);
+        return true;
+    }
     let links = locations
         .into_iter()
         .map(|location| HoverLink::LspLocation(location, server_id))
@@ -208,6 +217,79 @@ fn try_show_references(
         .detach_and_log_err(cx);
 
     true
+}
+
+/// Shows a code lens' locations in the results picker or popup, like
+/// `FindAllReferences` and `GoToImplementation` do, instead of a multibuffer.
+fn show_locations_in_picker(
+    arguments: &[serde_json::Value],
+    action: &CodeAction,
+    locations: Vec<lsp::Location>,
+    origin: Option<workspace::NavigationEntry>,
+    editor: &mut Editor,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    // rust-analyzer titles these lenses "N implementations" or "N references".
+    let implementations = action
+        .lsp_action
+        .command()
+        .is_some_and(|command| command.title.contains("implementation"));
+    let multi_buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+    // The second argument is the position of the symbol the lens belongs to.
+    let symbol_position = serde_json::from_value::<lsp::Position>(arguments[1].clone())
+        .ok()
+        .and_then(|position| {
+            let buffer = editor.buffer().read(cx).buffer(action.range.start.buffer_id)?;
+            let buffer_snapshot = buffer.read(cx).snapshot();
+            let point = buffer_snapshot.clip_point_utf16(
+                language::Unclipped(language::PointUtf16::new(position.line, position.character)),
+                Bias::Left,
+            );
+            multi_buffer_snapshot.anchor_in_excerpt(buffer_snapshot.anchor_before(point))
+        })
+        .or_else(|| multi_buffer_snapshot.anchor_in_excerpt(action.range.start))
+        .unwrap_or_else(|| editor.selections.newest_anchor().head());
+    let resolve_locations = locations
+        .into_iter()
+        .map(|location| editor.compute_target_location(location, action.server_id, window, cx))
+        .collect::<Vec<_>>();
+    cx.spawn_in(window, async move |editor, cx| {
+        let locations = futures::future::join_all(resolve_locations)
+            .await
+            .into_iter()
+            .filter_map(|location| util::ResultExt::log_err(location).flatten())
+            .collect::<Vec<_>>();
+        editor.update_in(cx, |editor, window, cx| {
+            let action = OpenDefinitionLocations(Arc::new(DefinitionLocations {
+                editor: cx.weak_entity(),
+                position: symbol_position,
+                kind: if implementations {
+                    GotoDefinitionKind::Implementation
+                } else {
+                    GotoDefinitionKind::Symbol
+                },
+                references: !implementations,
+                locations,
+                origin,
+            }));
+            let focus_handle = editor.focus_handle.clone();
+            window.defer(cx, move |window, cx| {
+                if window.is_action_available_in(&action, &focus_handle) {
+                    focus_handle.dispatch_action(&action, window, cx);
+                } else {
+                    action
+                        .0
+                        .editor
+                        .update(cx, |editor, cx| {
+                            editor.open_definition_locations(&action, window, cx);
+                        })
+                        .ok();
+                }
+            });
+        })
+    })
+    .detach_and_log_err(cx);
 }
 
 impl Editor {

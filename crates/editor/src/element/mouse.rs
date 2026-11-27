@@ -10,7 +10,11 @@ use gpui::{
     point, px,
 };
 use multi_buffer::MultiBufferRow;
-use project::DisableAiSettings;
+use project::{
+    DisableAiSettings,
+    debugger::breakpoint_store::{Breakpoint, BreakpointEditAction},
+    project_settings::ProjectSettings,
+};
 use settings::Settings;
 use sum_tree::Bias;
 use text::SelectionGoal;
@@ -18,7 +22,7 @@ use util::{RangeExt, debug_panic};
 
 use super::{EditorElement, EditorLayout, LineNumberLayout, PositionMap, SplitSide};
 use crate::{
-    CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
+    Anchor, CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
     PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
     display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
@@ -176,7 +180,15 @@ impl EditorElement {
             indicator.is_active && start_row == valid_point.row()
         });
 
+        // In JetBrains' layout the button sits on the line number, so it only
+        // shows up over the line numbers, not next to the git diff strip.
+        let over_hover_button_area = !EditorElement::jetbrains_gutter(&position_map.snapshot, cx)
+            || editor
+                .gutter_dimensions
+                .line_numbers_column()
+                .contains(&(event.position.x - gutter_hitbox.origin.x));
         let gutter_hover_button = if gutter_hovered
+            && over_hover_button_area
             && !is_on_diff_review_button_row
             && split_side != Some(SplitSide::Left)
         {
@@ -567,6 +579,50 @@ impl EditorElement {
         });
     }
 
+    /// Where to toggle a breakpoint for a click on the line numbers, which
+    /// does that in JetBrains' layout: the start of the clicked line, when the
+    /// click was on the number of one of a file's lines.
+    fn line_number_breakpoint_position(
+        editor: &Editor,
+        event: &MouseDownEvent,
+        position_map: &PositionMap,
+        cx: &App,
+    ) -> Option<Anchor> {
+        let snapshot = &position_map.snapshot;
+        let column = editor.gutter_dimensions.line_numbers_column();
+        if !Self::jetbrains_gutter(snapshot, cx)
+            || !column.contains(&(event.position.x - position_map.gutter_hitbox.origin.x))
+        {
+            return None;
+        }
+        let display_row = position_map
+            .point_for_position(event.position)
+            .exact_unclipped
+            .row();
+        if display_row > snapshot.max_point().row() {
+            return None;
+        }
+        let row_info = snapshot.row_infos(display_row).next()?;
+        if row_info.buffer_row.is_none()
+            || row_info.expand_info.is_some()
+            || row_info
+                .diff_status
+                .is_some_and(|status| status.is_deleted())
+        {
+            return None;
+        }
+        let position =
+            snapshot.display_point_to_anchor(DisplayPoint::new(display_row, 0), Bias::Right);
+        // Breakpoints are kept by file path.
+        snapshot
+            .buffer_snapshot()
+            .anchor_to_buffer_anchor(position)
+            .is_some_and(|(_, buffer_snapshot)| {
+                project::File::from_dyn(buffer_snapshot.file()).is_some()
+            })
+            .then_some(position)
+    }
+
     fn mouse_left_down(
         editor: &mut Editor,
         event: &MouseDownEvent,
@@ -599,7 +655,24 @@ impl EditorElement {
                         .then(|| multi_buffer_range.clone()),
                 })
         {
-            editor.toggle_single_diff_hunk(hovered_hunk, cx);
+            if ProjectSettings::get_global(cx).git.hunk_popup {
+                editor.show_diff_hunk_popup(hovered_hunk, window, cx);
+            } else {
+                editor.toggle_single_diff_hunk(hovered_hunk, cx);
+            }
+            cx.notify();
+            return;
+        } else if gutter_hitbox.is_hovered(window)
+            && let Some(breakpoint_position) =
+                Self::line_number_breakpoint_position(editor, event, position_map, cx)
+        {
+            window.focus(&editor.focus_handle, cx);
+            editor.edit_breakpoint_at_anchor(
+                breakpoint_position,
+                Breakpoint::new_standard(),
+                BreakpointEditAction::Toggle,
+                cx,
+            );
             cx.notify();
             return;
         } else if gutter_hitbox.is_hovered(window) {

@@ -1750,4 +1750,25 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    // LSP results shown with `"lsp_results_location": "adjacent_pane"`.
+    "context": "Editor && lsp_results_pane && mode == full && !menu && !multiple_selections",
+    "bindings": {
+      "enter": "editor::OpenExcerpts",
+      "escape": "pane::CloseActiveItem",
+    },
+  },
+  {
+    "context": "SearchEverywhere > Picker > Editor",
+    "bindings": {
+      "tab": "search_everywhere::NextTab",
+      "shift-tab": "search_everywhere::PreviousTab",
+    },
+  },
+  {
+    "context": "DiffHunkPopup",
+    "bindings": {
+      "escape": "menu::Cancel",
+    },
+  },
 ]

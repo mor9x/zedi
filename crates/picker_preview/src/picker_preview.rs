@@ -25,7 +25,19 @@ pub fn editor_preview(
     cx: &mut App,
 ) -> Arc<dyn PreviewBackend> {
     Arc::new(EditorPreviewHandle(
-        cx.new(|cx| EditorPreview::new(project, window, cx)),
+        cx.new(|cx| EditorPreview::new(project, false, window, cx)),
+    ))
+}
+
+/// A preview drawn on the surface of the popover it's in, rather than in the
+/// colors of an editor, so it isn't mistaken for the editor behind the popover.
+pub fn popover_editor_preview(
+    project: Entity<Project>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<dyn PreviewBackend> {
+    Arc::new(EditorPreviewHandle(
+        cx.new(|cx| EditorPreview::new(project, true, window, cx)),
     ))
 }
 
@@ -61,6 +73,8 @@ struct EditorPreview {
     /// When set show a text message instead of a preview
     message: Option<HighlightedText>,
     preview_editor: Entity<Editor>,
+    /// The background of the match's row.
+    match_row_color: fn(&App) -> gpui::Hsla,
     // An empty-EOF match should keep highlighting one row even after it gains text.
     single_row_highlight_anchor: Option<Anchor>,
     /// Store the load preview task so we have only one at the time
@@ -69,7 +83,12 @@ struct EditorPreview {
 }
 
 impl EditorPreview {
-    fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        project: Entity<Project>,
+        on_popover: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let preview_editor = cx.new(|cx: &mut Context<Editor>| {
             let capability = language::Capability::ReadWrite; // Later narrowed per buffer
             let multi_buffer = cx.new(|_| MultiBuffer::without_headers(capability));
@@ -97,8 +116,19 @@ impl EditorPreview {
             editor.set_show_indent_guides(false, cx);
             editor.set_show_cursor_when_unfocused(true, cx);
             editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
+            if on_popover {
+                editor.set_background_color(|colors| colors.elevated_surface_background, cx);
+            }
             editor
         });
+        // The editor's active line color is meant for the editor's own
+        // background; on a popover the match's row takes the color of the
+        // selected row in the popover's list.
+        let match_row_color: fn(&App) -> gpui::Hsla = if on_popover {
+            |cx| cx.theme().colors().ghost_element_selected
+        } else {
+            |cx| cx.theme().colors().editor_active_line_background
+        };
 
         let multi_buffer = preview_editor.read(cx).buffer().clone();
         let multibuffer_subscription = cx.subscribe(&multi_buffer, |this, _, event, cx| {
@@ -110,6 +140,7 @@ impl EditorPreview {
         let mut this = Self {
             project,
             preview_editor,
+            match_row_color,
             _worktree: None,
             message: None,
             single_row_highlight_anchor: None,
@@ -245,6 +276,7 @@ impl EditorPreview {
         let max_visible_rows =
             (window.viewport_size().height / MIN_LINE_HEIGHT_PX).ceil() as u32 + MARGIN;
 
+        let match_row_color = self.match_row_color;
         self.single_row_highlight_anchor = self.preview_editor.update(cx, |editor, cx| {
             let snapshot = buffer.read(cx).text_snapshot();
             let focus_row = highlight
@@ -284,7 +316,7 @@ impl EditorPreview {
             if !highlight_empty_last_line {
                 editor.highlight_rows::<SearchMatchLineHighlight>(
                     range.clone(),
-                    |cx| cx.theme().colors().editor_active_line_background,
+                    match_row_color,
                     RowHighlightOptions::default(),
                     cx,
                 );
@@ -307,6 +339,7 @@ impl EditorPreview {
             return;
         };
 
+        let match_row_color = self.match_row_color;
         self.preview_editor.update(cx, |editor, cx| {
             editor.clear_row_highlights::<SearchMatchLineHighlight>();
             let snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -325,7 +358,7 @@ impl EditorPreview {
 
                 editor.highlight_rows::<SearchMatchLineHighlight>(
                     start..end,
-                    |cx| cx.theme().colors().editor_active_line_background,
+                    match_row_color,
                     RowHighlightOptions::default(),
                     cx,
                 );
@@ -337,6 +370,21 @@ impl EditorPreview {
     /// Keep the scroll as far left as possible while showing the match.
     /// Vertically center the match as much as possible
     fn scroll_to_focus_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let laid_out = self.preview_editor.read(cx).visible_line_count().is_some();
+        self.center_focus_match(window, cx);
+        if !laid_out {
+            // Until the editor is drawn it doesn't know how many lines it
+            // shows, so the match ends up at the top; once the next frame
+            // has drawn it, center the match again.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, window, cx| {
+                    this.center_focus_match(window, cx)
+                });
+            });
+        }
+    }
+
+    fn center_focus_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_editor.update(cx, |editor, cx| {
             let display_snapshot = editor.display_snapshot(cx);
             let buffer_snapshot = display_snapshot.buffer_snapshot();
@@ -464,7 +512,8 @@ mod tests {
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| Buffer::local("header\n", cx));
         let cx = cx.add_empty_window();
-        let preview = cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, window, cx)));
+        let preview =
+            cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, false, window, cx)));
         (preview, buffer, cx)
     }
 
@@ -513,6 +562,46 @@ mod tests {
                 .into_keys()
                 .collect()
         })
+    }
+
+    #[gpui::test]
+    async fn test_preview_centers_match_once_drawn(cx: &mut TestAppContext) {
+        let (preview, buffer, cx) = init_preview(cx).await;
+        buffer.update(cx, |buffer, cx| {
+            let text = (0..100).map(|row| format!("line {row}\n")).collect::<String>();
+            buffer.set_text(text, cx);
+        });
+        show_match(&preview, &buffer, Point::new(50, 0)..Point::new(50, 4), cx);
+        let editor = preview.read_with(cx, |preview, _| preview.preview_editor.clone());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx).y),
+            50.,
+            "before it is drawn, the preview doesn't know how many lines it shows"
+        );
+
+        for _ in 0..2 {
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(800.), px(240.)),
+                |_, cx| {
+                    preview.update(cx, |preview, cx| {
+                        preview.render(PreviewLayout::Below, cx).into_any_element()
+                    })
+                },
+            );
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        let (scroll_top, visible_lines) = editor.update(cx, |editor, cx| {
+            (
+                editor.scroll_position(cx).y,
+                editor.visible_line_count().expect("the preview was drawn"),
+            )
+        });
+        assert_eq!(
+            scroll_top,
+            50. - (visible_lines - 1.) / 2.,
+            "once drawn, the match is centered"
+        );
     }
 
     #[gpui::test]

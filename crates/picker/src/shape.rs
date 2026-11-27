@@ -358,6 +358,16 @@ impl SizeBounds {
         }
     }
 
+    /// Clamps the results' height by moving the bottom edge, leaving the
+    /// preview below them as tall as it is.
+    pub(crate) fn clamp_results_height(&self, working: &mut PositionAndShape, window: &Window) {
+        let min_results = self.min_results.height * window.rem_size();
+        let max_results = (self.max_height.as_pixels(window) - working.preview).max(min_results);
+        let results =
+            (working.bottom - working.top - working.preview).clamp(min_results, max_results);
+        working.bottom = working.top + results + working.preview;
+    }
+
     /// Clamps the divider between the results and the preview so both panes stay
     /// above their minimums. Runs last in each side's clamp so the divider gets
     /// the final say after the outer edges have been bounded.
@@ -641,6 +651,12 @@ impl Shape {
     pub(crate) fn reset_height(&mut self, default: &Centered) {
         if let Shape::HorizontallyCentered(Centered { height, .. }) = self {
             *height = default.height;
+        }
+    }
+
+    pub(crate) fn reset_preview(&mut self, default: &Centered) {
+        if let Shape::HorizontallyCentered(Centered { preview_size, .. }) = self {
+            *preview_size = default.preview_size;
         }
     }
 

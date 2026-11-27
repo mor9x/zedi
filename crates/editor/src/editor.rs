@@ -261,6 +261,7 @@ use task::TaskVariables;
 use text::{BufferId, FromAnchor, OffsetUtf16, Rope, ToOffset as _, ToPoint as _};
 use theme::{
     AccentColors, ActiveTheme, GlobalTheme, PlayerColor, StatusColors, SyntaxTheme, Theme,
+    ThemeColors,
 };
 use theme_settings::{ThemeSettings, observe_buffer_font_size_adjustment};
 use ui::{
@@ -1116,6 +1117,7 @@ pub struct Editor {
     gutter_dimensions: GutterDimensions,
     style: Option<EditorStyle>,
     text_style_refinement: Option<TextStyleRefinement>,
+    background_color: Option<fn(&ThemeColors) -> Hsla>,
     next_editor_action_id: EditorActionId,
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
@@ -1208,6 +1210,9 @@ pub struct Editor {
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
     pub lookup_key: Option<Box<dyn Any + Send + Sync>>,
+    /// Set on LSP results multibuffers opened with [`OpenResultsIn::AdjacentPane`]:
+    /// the pane the search started from, where opened results are shown.
+    pub(crate) lsp_results_origin_pane: Option<WeakEntity<Pane>>,
     on_local_selections_changed:
         Option<Box<dyn Fn(Point, &mut Window, &mut Context<Self>) + 'static>>,
     suppress_selection_callback: bool,
@@ -1302,6 +1307,9 @@ pub struct GutterDimensions {
     pub width: Pixels,
     pub margin: Pixels,
     pub git_blame_entries_width: Option<Pixels>,
+    /// The width of a digit of the line numbers, which are right-aligned in
+    /// [`Self::line_numbers_column`].
+    pub line_number_digit_width: Pixels,
 }
 
 impl GutterDimensions {
@@ -1318,6 +1326,11 @@ impl GutterDimensions {
     /// The full width of the space taken up by the gutter.
     pub fn full_width(&self) -> Pixels {
         self.margin + self.width
+    }
+
+    /// Where the line numbers go, measured from the gutter's left edge.
+    pub fn line_numbers_column(&self) -> Range<Pixels> {
+        self.left_padding..self.width - self.right_padding
     }
 }
 
@@ -2581,6 +2594,7 @@ impl Editor {
             serialize_selections: Task::ready(()),
             serialize_folds: Task::ready(()),
             text_style_refinement: None,
+            background_color: None,
             load_diff_task: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
@@ -2590,6 +2604,7 @@ impl Editor {
             selection_drag_state: SelectionDragState::None,
             folding_newlines: Task::ready(()),
             lookup_key: None,
+            lsp_results_origin_pane: None,
             select_next_options: None,
             on_local_selections_changed: None,
             suppress_selection_callback: false,
@@ -2869,6 +2884,10 @@ impl Editor {
             }
         } else {
             key_context.add("multibuffer");
+        }
+
+        if self.lsp_results_origin_pane.is_some() {
+            key_context.add("lsp_results_pane");
         }
 
         if has_active_edit_prediction {
@@ -4788,10 +4807,13 @@ impl Editor {
             })
     }
 
+    /// `on_line_number` is set when the button sits on the line number, in
+    /// the gutter's JetBrains layout, where it shows as a faint breakpoint.
     fn render_gutter_hover_button(
         &self,
         position: Anchor,
         row: DisplayRow,
+        on_line_number: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> IconButton {
@@ -4818,12 +4840,17 @@ impl Editor {
             primary
         };
 
+        let color = if on_line_number && intent == GutterButtonIntent::SetBreakpoint {
+            Color::Custom(cx.theme().colors().debugger_accent.opacity(0.5))
+        } else {
+            intent.color()
+        };
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
         IconButton::new(("add_breakpoint_button", row.0 as usize), intent.icon())
             .icon_size(IconSize::XSmall)
             .size(ui::ButtonSize::None)
-            .icon_color(intent.color())
+            .icon_color(color)
             .style(ButtonStyle::Transparent)
             .on_click(cx.listener({
                 move |editor, _: &ClickEvent, window, cx| {
@@ -9288,6 +9315,7 @@ impl Editor {
                     false,
                     false,
                     MultibufferSelectionMode::All,
+                    false,
                     window,
                     cx,
                 );
@@ -10686,6 +10714,7 @@ impl Editor {
             workspace.downgrade(),
             new_selections_by_buffer,
             split,
+            self.lsp_results_origin_pane.clone(),
             window,
             cx,
         );
@@ -10698,6 +10727,7 @@ impl Editor {
             (Vec<Range<BufferOffset>>, Option<u32>),
         >,
         split: bool,
+        origin_pane: Option<WeakEntity<Pane>>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -10707,7 +10737,16 @@ impl Editor {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    let pane = if split {
+                    // Results shown in an adjacent pane open back in the pane the
+                    // search started from, keeping the results visible.
+                    let origin_pane = origin_pane
+                        .and_then(|pane| pane.upgrade())
+                        .filter(|pane| workspace.panes().contains(pane))
+                        .filter(|pane| pane != workspace.active_pane());
+                    let split = split || origin_pane.is_some();
+                    let pane = if let Some(origin_pane) = origin_pane {
+                        origin_pane
+                    } else if split {
                         workspace.adjacent_pane(window, cx)
                     } else {
                         workspace.active_pane().clone()
@@ -11184,6 +11223,14 @@ impl Editor {
     ) -> Option<gpui::Point<Pixels>> {
         let source_point = source.to_display_point(editor_snapshot);
         self.display_to_pixel_point(source_point, editor_snapshot, window, cx)
+    }
+
+    /// Where `anchor` was drawn in the last frame, in window coordinates: at
+    /// its column, at the vertical center of its line. `None` when it was not
+    /// visible.
+    pub fn window_position_of_anchor(&self, anchor: Anchor) -> Option<gpui::Point<Pixels>> {
+        let position_map = self.last_position_map.as_ref()?;
+        position_map.window_position_of(anchor.to_display_point(&position_map.snapshot))
     }
 
     pub fn display_to_pixel_point(
@@ -11664,11 +11711,14 @@ impl Editor {
             text_style.refine(text_style_refinement)
         }
 
-        let background = match self.mode {
-            EditorMode::SingleLine => cx.theme().system().transparent,
-            EditorMode::AutoHeight { .. } => cx.theme().system().transparent,
-            EditorMode::Full { .. } => cx.theme().colors().editor_background,
-            EditorMode::Minimap { .. } => cx.theme().colors().editor_background.opacity(0.7),
+        let background = match (self.background_color, &self.mode) {
+            (Some(color), _) => color(cx.theme().colors()),
+            (None, EditorMode::SingleLine) => cx.theme().system().transparent,
+            (None, EditorMode::AutoHeight { .. }) => cx.theme().system().transparent,
+            (None, EditorMode::Full { .. }) => cx.theme().colors().editor_background,
+            (None, EditorMode::Minimap { .. }) => {
+                cx.theme().colors().editor_background.opacity(0.7)
+            }
         };
 
         EditorStyle {
@@ -12533,6 +12583,11 @@ impl EditorSnapshot {
             let show_line_numbers = self
                 .show_line_numbers
                 .unwrap_or(gutter_settings.line_numbers);
+            let line_number_digit_width = if show_line_numbers {
+                column_pixels(style, 1, window)
+            } else {
+                Pixels::ZERO
+            };
             let line_gutter_width = if show_line_numbers {
                 // Avoid flicker-like gutter resizes when the line number gains another digit by
                 // only resizing the gutter on files with > 10**min_line_number_digits lines.
@@ -12598,6 +12653,7 @@ impl EditorSnapshot {
                 width: line_gutter_width + left_padding + right_padding,
                 margin: GutterDimensions::default_gutter_margin(font_id, font_size, cx),
                 git_blame_entries_width,
+                line_number_digit_width,
             }
         } else if self.offset_content {
             GutterDimensions::default_with_margin(font_id, font_size, cx)

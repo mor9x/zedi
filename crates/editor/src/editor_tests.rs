@@ -38274,6 +38274,108 @@ async fn test_gutter_hover_button_hidden_for_unsaved_buffer(cx: &mut TestAppCont
     });
 }
 
+#[gpui::test]
+async fn test_jetbrains_gutter_sets_breakpoints_on_line_numbers(cx: &mut TestAppContext) {
+    let mut editor_cx = build_gutter_hover_test_editor(true, cx).await;
+    update_test_editor_settings(cx, &|settings| {
+        settings.gutter.get_or_insert_default().jetbrains_layout = Some(true);
+    });
+    let cx = &mut editor_cx;
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    let (gutter_bounds, line_numbers, line_height) = cx.update_editor(|editor, _, _| {
+        let position_map = editor
+            .last_position_map
+            .as_ref()
+            .expect("expected editor position map");
+        (
+            position_map.gutter_hitbox.bounds,
+            editor.gutter_dimensions.line_numbers_column(),
+            position_map.line_height,
+        )
+    });
+    let first_line_number = point(
+        gutter_bounds.origin.x + (line_numbers.start + line_numbers.end) / 2.,
+        gutter_bounds.origin.y + line_height / 2.,
+    );
+    let gutter_left_edge = point(gutter_bounds.origin.x + px(2.), first_line_number.y);
+
+    cx.simulate_mouse_move(gutter_left_edge, None, Modifiers::none());
+    cx.update_editor(|editor, _, _| {
+        assert!(
+            editor.gutter_hover_button.0.is_none(),
+            "the button for setting a breakpoint only shows up over the line numbers"
+        );
+    });
+    cx.simulate_mouse_move(first_line_number, None, Modifiers::none());
+    cx.update_editor(|editor, _, _| {
+        assert!(editor.gutter_hover_button.0.is_some());
+    });
+
+    let breakpoint_rows = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            editor
+                .breakpoint_store()
+                .as_ref()
+                .expect("expected a breakpoint store")
+                .read(cx)
+                .all_source_breakpoints(cx)
+                .into_values()
+                .flatten()
+                .map(|breakpoint| breakpoint.row)
+                .collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_click(first_line_number, Modifiers::none());
+    assert_eq!(
+        breakpoint_rows(cx),
+        [0],
+        "clicking a line number sets a breakpoint"
+    );
+    cx.simulate_click(first_line_number, Modifiers::none());
+    assert_eq!(
+        breakpoint_rows(cx),
+        Vec::<u32>::new(),
+        "clicking it again removes it"
+    );
+}
+
+#[gpui::test]
+async fn test_jetbrains_gutter_puts_diff_strip_next_to_code(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.gutter.get_or_insert_default().jetbrains_layout = Some(true);
+    });
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+    cx.set_state("fn one() {}\nfn ˇthree() {}\n");
+    cx.set_head_text("fn one() {}\nfn two() {}\n");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    cx.update_editor(|editor, _, _| {
+        let position_map = editor
+            .last_position_map
+            .as_ref()
+            .expect("expected editor position map");
+        let strip = position_map
+            .display_hunks
+            .iter()
+            .find_map(|(_, hitbox)| hitbox.as_ref())
+            .expect("expected the change to have a strip in the gutter");
+        assert_eq!(
+            strip.bounds.right(),
+            position_map.gutter_hitbox.bounds.right(),
+            "the diff strip is on the gutter's right edge, next to the code"
+        );
+    });
+}
+
 fn right_click_gutter_row_zero(cx: &mut EditorTestContext) {
     cx.update(|window, cx| {
         window.refresh();
@@ -52717,4 +52819,206 @@ fn document_color_rows(
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+#[gpui::test]
+async fn test_find_all_references_in_adjacent_pane(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            references_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.editor.lsp_results_location = Some(OpenResultsIn::AdjacentPane);
+            });
+        });
+    });
+
+    cx.set_state(
+        &r#"
+        fn one() {
+            let mut a = two();
+            let mut b = two();
+        }
+
+        fn ˇtwo() {}"#
+            .unindent(),
+    );
+    // Each request returns a different set of references, so every search
+    // produces a new results editor rather than reusing an identical one.
+    let request_count = Arc::new(AtomicUsize::new(0));
+    cx.lsp.set_request_handler::<lsp::request::References, _, _>({
+        let request_count = request_count.clone();
+        move |params, _| {
+            let call = request_count.fetch_add(1, atomic::Ordering::SeqCst) as u32;
+            async move {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(vec![
+                    lsp::Location {
+                        uri: uri.clone(),
+                        range: lsp::Range::new(
+                            lsp::Position::new(1 + call % 2, 16),
+                            lsp::Position::new(1 + call % 2, 19),
+                        ),
+                    },
+                    lsp::Location {
+                        uri,
+                        range: lsp::Range::new(lsp::Position::new(5, 3), lsp::Position::new(5, 6)),
+                    },
+                ]))
+            }
+        }
+    });
+
+    let source_editor = cx.editor.clone();
+    let source_pane = cx.update_workspace(|workspace, _, _| workspace.active_pane().clone());
+
+    let results_pane_after_search = |cx: &mut EditorLspTestContext| {
+        cx.update_workspace(|workspace, _, cx| {
+            assert_eq!(workspace.panes().len(), 2, "results should open in a split");
+            let results_pane = workspace.active_pane().clone();
+            assert_ne!(results_pane, source_pane, "results pane should be focused");
+            let results_editors = results_pane
+                .read(cx)
+                .items()
+                .filter_map(|item| item.downcast::<Editor>())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                results_editors.len(),
+                1,
+                "earlier results should be replaced, not accumulated"
+            );
+            let results_editor = results_editors[0].clone();
+            let origin = results_editor
+                .read(cx)
+                .lsp_results_origin_pane
+                .clone()
+                .and_then(|pane| pane.upgrade());
+            assert_eq!(origin.as_ref(), Some(&source_pane));
+            assert!(!results_editor.read(cx).buffer().read(cx).is_singleton());
+            (results_pane, results_editor)
+        })
+    };
+
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            source_pane.update(cx, |pane, cx| {
+                let index = pane.index_for_item(&source_editor).unwrap();
+                pane.activate_item(index, true, true, window, cx);
+            })
+        });
+        let navigated = cx
+            .update(|window, cx| {
+                source_editor.update(cx, |editor, cx| {
+                    editor.find_all_references(&FindAllReferences::default(), window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .expect("Failed to navigate to references");
+        assert_eq!(navigated, Navigated::Yes);
+        cx.run_until_parked();
+        results_pane_after_search(&mut cx);
+    }
+
+    // Opening a result shows it in the pane the search started from, and keeps
+    // the results visible.
+    let (results_pane, results_editor) = results_pane_after_search(&mut cx);
+    cx.update(|window, cx| {
+        results_editor.update(cx, |editor, cx| {
+            editor.open_excerpts(&OpenExcerpts, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update_workspace(|workspace, _, cx| {
+        assert_eq!(workspace.panes().len(), 2);
+        assert_eq!(workspace.active_pane(), &source_pane);
+        assert_eq!(results_pane.read(cx).items_len(), 1);
+    });
+}
+
+#[gpui::test]
+async fn test_diff_hunk_popup_shows_original_text(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+    cx.set_state(
+        &r#"
+        fn one() {}
+        fn ˇthree() {}
+        "#
+        .unindent(),
+    );
+    cx.set_head_text(
+        &r#"
+        fn one() {}
+        fn two() {}
+        "#
+        .unindent(),
+    );
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        let head = editor.selections.newest_anchor().head();
+        editor.show_diff_hunk_popup(head..head, window, cx);
+    });
+    cx.run_until_parked();
+
+    let popup = cx.update_workspace(|workspace, _, cx| {
+        workspace.active_modal::<crate::git::hunk_popup::DiffHunkPopup>(cx)
+    });
+    let popup = popup.expect("clicking a change should open its popup");
+    let top_left = cx.update(|_, cx| {
+        let popup = popup.read(cx);
+        assert_eq!(popup.original_text(), "fn two() {}");
+        assert_eq!(popup.changed_words(), ["two"]);
+        popup.top_left()
+    });
+
+    // The popup is anchored, so it lies outside the space its modal takes up;
+    // clicking its original text must not count as clicking outside it.
+    cx.simulate_click(top_left + point(px(200.), px(40.)), Modifiers::none());
+    let popup = cx.update_workspace(|workspace, _, cx| {
+        workspace.active_modal::<crate::git::hunk_popup::DiffHunkPopup>(cx)
+    });
+    assert!(popup.is_some(), "clicking inside the popup keeps it open");
+}
+
+#[gpui::test]
+async fn test_diff_hunk_popup_tells_changed_blank_lines_from_added_lines(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+    for (head_text, added) in [("fn one() {}\n\n", false), ("fn one() {}\n", true)] {
+        cx.set_state("fn one() {}\nˇx\n");
+        cx.set_head_text(head_text);
+        cx.run_until_parked();
+
+        cx.update_editor(|editor, window, cx| {
+            let head = editor.selections.newest_anchor().head();
+            editor.show_diff_hunk_popup(head..head, window, cx);
+        });
+        cx.run_until_parked();
+        let popup = cx
+            .update_workspace(|workspace, _, cx| {
+                workspace.active_modal::<crate::git::hunk_popup::DiffHunkPopup>(cx)
+            })
+            .expect("clicking a change should open its popup");
+        cx.update(|_, cx| {
+            let popup = popup.read(cx);
+            assert_eq!(popup.original_text(), "");
+            assert_eq!(
+                popup.is_addition(),
+                added,
+                "a changed blank line had a line before, an added line did not"
+            );
+        });
+        cx.update_workspace(|workspace, window, cx| workspace.hide_modal(window, cx));
+    }
 }

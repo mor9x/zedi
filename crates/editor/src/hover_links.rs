@@ -33,6 +33,9 @@ pub struct DefinitionLocations {
     pub editor: WeakEntity<Editor>,
     pub position: Anchor,
     pub kind: GotoDefinitionKind,
+    /// The locations are references to the symbol at `position` (from a code
+    /// lens) rather than definitions of `kind`.
+    pub references: bool,
     pub locations: Vec<Location>,
     pub origin: Option<NavigationEntry>,
 }
@@ -404,13 +407,17 @@ impl Editor {
         if !split
             && self.lsp_data_enabled()
             && self.workspace().is_some()
-            && EditorSettings::get_global(cx).lsp_results_location == OpenResultsIn::Picker
+            && matches!(
+                EditorSettings::get_global(cx).lsp_results_location,
+                OpenResultsIn::Picker | OpenResultsIn::Popup
+            )
             && links.iter().all(|link| matches!(link, HoverLink::Text(_)))
         {
             let action = OpenDefinitionLocations(Arc::new(DefinitionLocations {
                 editor: cx.weak_entity(),
                 position,
                 kind,
+                references: false,
                 locations: links
                     .into_iter()
                     .filter_map(|link| match link {

@@ -554,6 +554,13 @@ pub struct GutterContent {
     ///
     /// Default: "default"
     pub git_gutter_width: Option<GitGutterWidth>,
+    /// Whether to lay the gutter out like JetBrains IDEs: breakpoints sit on
+    /// the line numbers and clicking a line number toggles one, and the git
+    /// diff indicators sit next to the code, away from them. Applies to
+    /// editors of a single file that show line numbers and breakpoints.
+    ///
+    /// Default: false
+    pub jetbrains_layout: Option<bool>,
 }
 
 /// Whether to display code lenses from language servers above code elements.
@@ -911,6 +918,14 @@ pub enum OpenResultsIn {
     MultiBuffer,
     /// Open the results in a filterable picker.
     Picker,
+    /// Open the results in a compact list anchored at the cursor, one row per
+    /// result, like JetBrains' "Show Usages" popup.
+    Popup,
+    /// Open the results in a multibuffer in the pane to the right, splitting
+    /// if needed. Later searches replace the previous results there instead
+    /// of piling up tabs, and opening a result jumps back in the pane the
+    /// search started from.
+    AdjacentPane,
 }
 
 /// How to scroll the target into view when navigating to a definition or reference.
