@@ -240,7 +240,10 @@ fn show_locations_in_picker(
     let symbol_position = serde_json::from_value::<lsp::Position>(arguments[1].clone())
         .ok()
         .and_then(|position| {
-            let buffer = editor.buffer().read(cx).buffer(action.range.start.buffer_id)?;
+            let buffer = editor
+                .buffer()
+                .read(cx)
+                .buffer(action.range.start.buffer_id)?;
             let buffer_snapshot = buffer.read(cx).snapshot();
             let point = buffer_snapshot.clip_point_utf16(
                 language::Unclipped(language::PointUtf16::new(position.line, position.character)),

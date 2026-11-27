@@ -38341,6 +38341,87 @@ async fn test_jetbrains_gutter_sets_breakpoints_on_line_numbers(cx: &mut TestApp
         Vec::<u32>::new(),
         "clicking it again removes it"
     );
+
+    // A double click's second press counts two clicks.
+    cx.simulate_click(first_line_number, Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: first_line_number,
+        modifiers: Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: first_line_number,
+        modifiers: Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    assert_eq!(
+        breakpoint_rows(cx),
+        [0],
+        "double clicking a line number sets a breakpoint"
+    );
+}
+
+#[gpui::test]
+async fn test_jetbrains_gutter_hover_button_skips_soft_wrapped_rows(cx: &mut TestAppContext) {
+    let mut editor_cx = build_gutter_hover_test_editor(true, cx).await;
+    update_test_editor_settings(cx, &|settings| {
+        settings.gutter.get_or_insert_default().jetbrains_layout = Some(true);
+    });
+    let cx = &mut editor_cx;
+    cx.set_state(&format!("ˇfn main() {{ {} }}\n", "x".repeat(2000)));
+    cx.update_editor(|editor, _, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::EditorWidth, cx);
+    });
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+
+    let (gutter_bounds, line_numbers, line_height, second_row_starts_a_line) =
+        cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let position_map = editor
+                .last_position_map
+                .as_ref()
+                .expect("expected editor position map");
+            let second_row = snapshot.row_infos(DisplayRow(1)).next();
+            (
+                position_map.gutter_hitbox.bounds,
+                editor.gutter_dimensions.line_numbers_column(),
+                position_map.line_height,
+                second_row
+                    .and_then(|row_info| row_info.buffer_row)
+                    .is_some(),
+            )
+        });
+    assert!(
+        !second_row_starts_a_line,
+        "the first line is soft-wrapped onto the second row"
+    );
+    let line_number_x = gutter_bounds.origin.x + (line_numbers.start + line_numbers.end) / 2.;
+
+    cx.simulate_mouse_move(
+        point(line_number_x, gutter_bounds.origin.y + line_height * 1.5),
+        None,
+        Modifiers::none(),
+    );
+    cx.update_editor(|editor, _, _| {
+        assert!(
+            editor.gutter_hover_button.0.is_none(),
+            "the rest of a soft-wrapped line has no line number to set a breakpoint on"
+        );
+    });
+    cx.simulate_mouse_move(
+        point(line_number_x, gutter_bounds.origin.y + line_height / 2.),
+        None,
+        Modifiers::none(),
+    );
+    cx.update_editor(|editor, _, _| {
+        assert!(editor.gutter_hover_button.0.is_some());
+    });
 }
 
 #[gpui::test]
@@ -52853,28 +52934,32 @@ async fn test_find_all_references_in_adjacent_pane(cx: &mut TestAppContext) {
     // Each request returns a different set of references, so every search
     // produces a new results editor rather than reusing an identical one.
     let request_count = Arc::new(AtomicUsize::new(0));
-    cx.lsp.set_request_handler::<lsp::request::References, _, _>({
-        let request_count = request_count.clone();
-        move |params, _| {
-            let call = request_count.fetch_add(1, atomic::Ordering::SeqCst) as u32;
-            async move {
-                let uri = params.text_document_position.text_document.uri;
-                Ok(Some(vec![
-                    lsp::Location {
-                        uri: uri.clone(),
-                        range: lsp::Range::new(
-                            lsp::Position::new(1 + call % 2, 16),
-                            lsp::Position::new(1 + call % 2, 19),
-                        ),
-                    },
-                    lsp::Location {
-                        uri,
-                        range: lsp::Range::new(lsp::Position::new(5, 3), lsp::Position::new(5, 6)),
-                    },
-                ]))
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>({
+            let request_count = request_count.clone();
+            move |params, _| {
+                let call = request_count.fetch_add(1, atomic::Ordering::SeqCst) as u32;
+                async move {
+                    let uri = params.text_document_position.text_document.uri;
+                    Ok(Some(vec![
+                        lsp::Location {
+                            uri: uri.clone(),
+                            range: lsp::Range::new(
+                                lsp::Position::new(1 + call % 2, 16),
+                                lsp::Position::new(1 + call % 2, 19),
+                            ),
+                        },
+                        lsp::Location {
+                            uri,
+                            range: lsp::Range::new(
+                                lsp::Position::new(5, 3),
+                                lsp::Position::new(5, 6),
+                            ),
+                        },
+                    ]))
+                }
             }
-        }
-    });
+        });
 
     let source_editor = cx.editor.clone();
     let source_pane = cx.update_workspace(|workspace, _, _| workspace.active_pane().clone());
@@ -52990,9 +53075,7 @@ async fn test_diff_hunk_popup_shows_original_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_diff_hunk_popup_tells_changed_blank_lines_from_added_lines(
-    cx: &mut TestAppContext,
-) {
+async fn test_diff_hunk_popup_tells_changed_blank_lines_from_added_lines(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
     for (head_text, added) in [("fn one() {}\n\n", false), ("fn one() {}\n", true)] {

@@ -53,7 +53,8 @@ impl Editor {
         };
         let base_text = diff.read(cx).base_text(cx);
         let base_range = hunk.diff_base_byte_range.start.0..hunk.diff_base_byte_range.end.0;
-        let (original_text, mut shown_highlights) = highlighted_text(&base_text, base_range.clone());
+        let (original_text, mut shown_highlights) =
+            highlighted_text(&base_text, base_range.clone());
         // The same word diff Zed shows when it expands the change inline. It is
         // relative to the start of the original text.
         let mut changed_words: Vec<Range<usize>> = self
@@ -106,7 +107,10 @@ impl Editor {
             (code_left - text_inset).max(position_map.gutter_hitbox.origin.x),
             position_map.text_hitbox.origin.y + position_map.line_height * rows_from_top as f32,
         );
-        let hunk_start = hunk.multi_buffer_range.start.to_point(&multi_buffer_snapshot);
+        let hunk_start = hunk
+            .multi_buffer_range
+            .start
+            .to_point(&multi_buffer_snapshot);
         let editor = cx.weak_entity();
         let hunk_range = hunk.multi_buffer_range;
         let is_addition = base_range.is_empty();
@@ -251,7 +255,8 @@ impl DiffHunkPopup {
         self.editor
             .update(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
-                let range = hunk_range.start.to_point(&snapshot)..hunk_range.end.to_point(&snapshot);
+                let range =
+                    hunk_range.start.to_point(&snapshot)..hunk_range.end.to_point(&snapshot);
                 editor.restore_hunks_in_ranges(vec![range], window, cx);
             })
             .ok();
@@ -261,7 +266,9 @@ impl DiffHunkPopup {
         let hunk_range = self.hunk_range.clone();
         cx.emit(DismissEvent);
         self.editor
-            .update(cx, |editor, cx| editor.toggle_single_diff_hunk(hunk_range, cx))
+            .update(cx, |editor, cx| {
+                editor.toggle_single_diff_hunk(hunk_range, cx)
+            })
             .ok();
     }
 
@@ -325,13 +332,15 @@ impl Render for DiffHunkPopup {
             .border_color(cx.theme().colors().border_variant)
             .child(
                 button("previous-change", IconName::ArrowUp, "Previous Change").on_click(
-                    cx.listener(|this, _, window, cx| this.go_to_change(Direction::Prev, window, cx)),
+                    cx.listener(|this, _, window, cx| {
+                        this.go_to_change(Direction::Prev, window, cx)
+                    }),
                 ),
             )
             .child(
-                button("next-change", IconName::ArrowDown, "Next Change").on_click(
-                    cx.listener(|this, _, window, cx| this.go_to_change(Direction::Next, window, cx)),
-                ),
+                button("next-change", IconName::ArrowDown, "Next Change").on_click(cx.listener(
+                    |this, _, window, cx| this.go_to_change(Direction::Next, window, cx),
+                )),
             )
             .child(
                 button("rollback", IconName::Undo, "Rollback Lines")

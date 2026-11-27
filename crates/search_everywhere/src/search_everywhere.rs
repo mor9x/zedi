@@ -195,7 +195,9 @@ impl SearchEverywhere {
         // the modal is then drawn pushed back into the window. Once it is
         // drawn, it is placed there, which resizing it starts from.
         cx.on_next_frame(window, |_, window, cx| {
-            cx.on_next_frame(window, |this, window, cx| this.place_where_drawn(window, cx));
+            cx.on_next_frame(window, |this, window, cx| {
+                this.place_where_drawn(window, cx)
+            });
         });
         Self {
             picker,
@@ -386,6 +388,20 @@ enum Entry {
     Action(usize),
 }
 
+/// What an entry shows. Unlike its index, it stays the same when results
+/// arrive around it.
+#[derive(Clone, PartialEq)]
+enum EntryKey {
+    File(ProjectPath),
+    Symbol {
+        path: SymbolLocation,
+        name: String,
+        /// The row and column the symbol starts at.
+        start: (u32, u32),
+    },
+    Action(usize),
+}
+
 struct SearchEverywhereDelegate {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
@@ -572,15 +588,20 @@ impl SearchEverywhereDelegate {
         })
     }
 
-    /// Fuzzy-matches the project's symbols (dependencies are left out, like
+    /// Fuzzy-matches `symbols`, the project's (dependencies are left out, like
     /// JetBrains does unless "Include non-project items" is checked).
-    fn match_symbols(&self, query: &str, cx: &App) -> Task<Vec<StringMatch>> {
+    fn match_symbols(&self, symbols: &[Symbol], query: &str, cx: &App) -> Task<Vec<StringMatch>> {
+        // rust-analyzer supports path queries like `foo::Bar`; match the last
+        // segment, once there is one.
+        let query = query
+            .rsplit_once("::")
+            .map_or(query, |(_, suffix)| suffix)
+            .to_owned();
         if !self.tab.searches_symbols() || query.is_empty() {
             return Task::ready(Vec::new());
         }
         let project = self.project.read(cx);
-        let candidates = self
-            .symbols
+        let candidates = symbols
             .iter()
             .enumerate()
             .filter(|(_, symbol)| match &symbol.path {
@@ -592,11 +613,6 @@ impl SearchEverywhereDelegate {
             .filter(|(_, symbol)| self.tab != Tab::Types || is_type(symbol.kind))
             .map(|(id, symbol)| StringMatchCandidate::new(id, symbol.label.filter_text()))
             .collect::<Vec<_>>();
-        // rust-analyzer supports path queries like `foo::Bar`; match the last segment.
-        let query = query
-            .rsplit_once("::")
-            .map_or(query, |(_, suffix)| suffix)
-            .to_owned();
         let cancel_flag = self.cancel_flag.clone();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
@@ -611,7 +627,10 @@ impl SearchEverywhereDelegate {
             )
             .await;
             matches.sort_unstable_by_key(|string_match| {
-                (Reverse(OrderedFloat(string_match.score)), string_match.candidate_id)
+                (
+                    Reverse(OrderedFloat(string_match.score)),
+                    string_match.candidate_id,
+                )
             });
             matches
         })
@@ -670,13 +689,36 @@ impl SearchEverywhereDelegate {
         })
     }
 
-    fn rebuild_entries(&mut self) {
-        let previously_selected = self
-            .selection_moved
-            .then(|| self.entries.get(self.selected_index).copied())
-            .flatten();
-        let (types, others): (Vec<usize>, Vec<usize>) = (0..self.symbol_matches.len())
-            .partition(|&index| {
+    fn entry_key(&self, entry: Entry) -> Option<EntryKey> {
+        Some(match entry {
+            Entry::File(index) => EntryKey::File(self.files.get(index)?.project_path.clone()),
+            Entry::Symbol(index) => {
+                let symbol = self
+                    .symbols
+                    .get(self.symbol_matches.get(index)?.candidate_id)?;
+                EntryKey::Symbol {
+                    path: symbol.path.clone(),
+                    name: symbol.name.clone(),
+                    start: (symbol.range.start.0.row, symbol.range.start.0.column),
+                }
+            }
+            Entry::Action(index) => EntryKey::Action(self.action_matches.get(index)?.candidate_id),
+        })
+    }
+
+    /// The entry the user moved the selection to, which stays selected as the
+    /// results change.
+    fn moved_selection(&self) -> Option<EntryKey> {
+        if !self.selection_moved {
+            return None;
+        }
+        self.entry_key(*self.entries.get(self.selected_index)?)
+    }
+
+    /// Lists the current results, keeping `previously_selected` selected.
+    fn rebuild_entries(&mut self, previously_selected: Option<EntryKey>) {
+        let (types, others): (Vec<usize>, Vec<usize>) =
+            (0..self.symbol_matches.len()).partition(|&index| {
                 self.symbols
                     .get(self.symbol_matches[index].candidate_id)
                     .is_some_and(|symbol| is_type(symbol.kind))
@@ -688,7 +730,10 @@ impl SearchEverywhereDelegate {
         match self.tab {
             Tab::All => {
                 let groups = [
-                    ("Types", types.into_iter().map(Entry::Symbol).collect::<Vec<_>>()),
+                    (
+                        "Types",
+                        types.into_iter().map(Entry::Symbol).collect::<Vec<_>>(),
+                    ),
                     ("Files", files.into_iter().map(Entry::File).collect()),
                     ("Symbols", others.into_iter().map(Entry::Symbol).collect()),
                     (
@@ -712,7 +757,11 @@ impl SearchEverywhereDelegate {
             Tab::Actions => entries.extend((0..self.action_matches.len()).map(Entry::Action)),
         }
         self.selected_index = previously_selected
-            .and_then(|selected| entries.iter().position(|entry| *entry == selected))
+            .and_then(|selected| {
+                entries
+                    .iter()
+                    .position(|entry| self.entry_key(*entry).as_ref() == Some(&selected))
+            })
             .unwrap_or(0);
         self.entries = entries;
         self.group_starts = group_starts;
@@ -726,12 +775,16 @@ impl SearchEverywhereDelegate {
                 Some(file.display_path.display(path_style).into_owned().into())
             }
             Entry::Symbol(index) => {
-                let symbol = self.symbols.get(self.symbol_matches.get(*index)?.candidate_id)?;
+                let symbol = self
+                    .symbols
+                    .get(self.symbol_matches.get(*index)?.candidate_id)?;
                 let line = symbol.range.start.0.row + 1;
                 Some(format!("{}:{line}", self.symbol_path(symbol, cx)).into())
             }
             Entry::Action(index) => {
-                let entry = self.actions.get(self.action_matches.get(*index)?.candidate_id)?;
+                let entry = self
+                    .actions
+                    .get(self.action_matches.get(*index)?.candidate_id)?;
                 Some(entry.action.name().into())
             }
         }
@@ -785,9 +838,9 @@ impl SearchEverywhereDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let buffer = self
-            .project
-            .update(cx, |project, cx| project.open_buffer_for_symbol(&symbol, cx));
+        let buffer = self.project.update(cx, |project, cx| {
+            project.open_buffer_for_symbol(&symbol, cx)
+        });
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |_, cx| {
             let buffer = buffer.await?;
@@ -797,9 +850,8 @@ impl SearchEverywhereDelegate {
                     .clip_point_utf16(symbol.range.start, Bias::Left);
                 let pane = split.then(|| workspace.adjacent_pane(window, cx));
                 // Like JetBrains, navigating opens a regular tab, never a preview.
-                let editor = workspace.open_project_item::<Editor>(
-                    pane, buffer, true, true, true, false, window, cx,
-                );
+                let editor = workspace
+                    .open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
                 editor.update(cx, |editor, cx| {
                     let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
                     let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
@@ -831,7 +883,11 @@ impl SearchEverywhereDelegate {
 
     fn render_file(&self, file: &FileEntry, cx: &App) -> (Option<Icon>, AnyElement) {
         let path_style = self.project.read(cx).path_style(cx);
-        let file_name = file.display_path.file_name().unwrap_or_default().to_string();
+        let file_name = file
+            .display_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string();
         let file_name_start = file.display_path.as_unix_str().len() - file_name.len();
         let file_name_positions = file
             .positions
@@ -872,10 +928,12 @@ impl SearchEverywhereDelegate {
             background_color: Some(theme.colors().text_accent.alpha(0.3)),
             ..Default::default()
         };
-        let match_highlights = string_match
-            .positions
-            .iter()
-            .map(|position| (*position..text.ceil_char_boundary(position + 1), match_style));
+        let match_highlights = string_match.positions.iter().map(|position| {
+            (
+                *position..text.ceil_char_boundary(position + 1),
+                match_style,
+            )
+        });
         let highlights =
             gpui::combine_highlights(match_highlights, syntax_runs).collect::<Vec<_>>();
         let settings = ThemeSettings::get_global(cx);
@@ -1137,9 +1195,11 @@ impl PickerDelegate for SearchEverywhereDelegate {
         let action_matches = self.match_actions(&query, cx);
         // Re-filter the symbols from the previous query right away, so results
         // don't flicker while the language servers answer the new one.
-        let previous_symbol_matches = self.match_symbols(&query, cx);
-        let symbols = (self.tab.searches_symbols() && !query.is_empty())
-            .then(|| self.project.update(cx, |project, cx| project.symbols(&query, cx)));
+        let previous_symbol_matches = self.match_symbols(&self.symbols, &query, cx);
+        let symbols = (self.tab.searches_symbols() && !query.is_empty()).then(|| {
+            self.project
+                .update(cx, |project, cx| project.symbols(&query, cx))
+        });
 
         cx.spawn_in(window, async move |picker, cx| {
             let files = files.await;
@@ -1152,10 +1212,11 @@ impl PickerDelegate for SearchEverywhereDelegate {
                         return false;
                     }
                     delegate.latest_search_id = search_id;
+                    let selected = delegate.moved_selection();
                     delegate.files = files;
                     delegate.action_matches = action_matches;
                     delegate.set_symbol_matches(previous_symbol_matches);
-                    delegate.rebuild_entries();
+                    delegate.rebuild_entries(selected);
                     cx.notify();
                     true
                 })
@@ -1166,14 +1227,14 @@ impl PickerDelegate for SearchEverywhereDelegate {
             let Some(symbols) = symbols.await.log_err() else {
                 return;
             };
+            // The rows keep showing the current symbols until these are matched.
             let Some(symbol_matches) = picker
                 .update(cx, |picker, cx| {
-                    let delegate = &mut picker.delegate;
+                    let delegate = &picker.delegate;
                     if search_id < delegate.latest_search_id {
                         return None;
                     }
-                    delegate.symbols = symbols;
-                    Some(delegate.match_symbols(&query, cx))
+                    Some(delegate.match_symbols(&symbols, &query, cx))
                 })
                 .ok()
                 .flatten()
@@ -1187,8 +1248,10 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     if search_id < delegate.latest_search_id {
                         return;
                     }
+                    let selected = delegate.moved_selection();
+                    delegate.symbols = symbols;
                     delegate.set_symbol_matches(symbol_matches);
-                    delegate.rebuild_entries();
+                    delegate.rebuild_entries(selected);
                     cx.notify();
                 })
                 .log_err();
@@ -1290,6 +1353,7 @@ mod tests {
     use project::FakeFs;
     use serde_json::json;
     use settings::SettingsStore;
+    use std::sync::Mutex;
     use util::path;
     use workspace::MultiWorkspace;
 
@@ -1322,6 +1386,34 @@ mod tests {
 
     async fn open_search(
         actions: Vec<Box<dyn Action>>,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Picker<SearchEverywhereDelegate>>,
+        Entity<SearchEverywhere>,
+        &mut VisualTestContext,
+    ) {
+        let symbols = Arc::new(Mutex::new(vec![
+            symbol(
+                "Shape",
+                lsp::SymbolKind::INTERFACE,
+                path!("/dir/shapes.rs"),
+                2,
+            ),
+            symbol(
+                "shape_area",
+                lsp::SymbolKind::FUNCTION,
+                path!("/dir/shapes.rs"),
+                9,
+            ),
+        ]));
+        open_search_with_symbols(actions, symbols, cx).await
+    }
+
+    /// Opens Search Everywhere on a project whose language server answers
+    /// with `symbols`, as they are when it is asked.
+    async fn open_search_with_symbols(
+        actions: Vec<Box<dyn Action>>,
+        symbols: Arc<Mutex<Vec<lsp::SymbolInformation>>>,
         cx: &mut TestAppContext,
     ) -> (
         Entity<Picker<SearchEverywhereDelegate>>,
@@ -1369,20 +1461,15 @@ mod tests {
             .await
             .expect("open main.rs");
         let fake_server = fake_servers.next().await.expect("fake language server");
-        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
-            move |_, _| async move {
-                Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
-                    symbol("Shape", lsp::SymbolKind::INTERFACE, path!("/dir/shapes.rs"), 2),
-                    symbol("shape_area", lsp::SymbolKind::FUNCTION, path!("/dir/shapes.rs"), 9),
-                ])))
-            },
-        );
+        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+            let symbols = symbols.lock().expect("symbols are not poisoned").clone();
+            async move { Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols))) }
+        });
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
-            multi_workspace.workspace().clone()
-        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let modal = cx.new_window_entity(|window, cx| {
             SearchEverywhere::new(
                 workspace.downgrade(),
@@ -1440,13 +1527,13 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, &mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/dir"), json!({ "main.rs": "" })).await;
+        fs.insert_tree(path!("/dir"), json!({ "main.rs": "" }))
+            .await;
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
-            multi_workspace.workspace().clone()
-        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         toggle_search(&workspace, cx);
         (workspace, cx)
     }
@@ -1640,7 +1727,9 @@ mod tests {
     async fn test_tabs_filter_results(cx: &mut TestAppContext) {
         init_test(cx);
         let (picker, modal, cx) = open_search(Vec::new(), cx).await;
-        picker.update_in(cx, |picker, window, cx| picker.set_query("shape", window, cx));
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("shape", window, cx)
+        });
         cx.run_until_parked();
         assert_eq!(
             rows(&picker, cx),
@@ -1663,7 +1752,9 @@ mod tests {
             "Symbols tab"
         );
         switch(cx);
-        picker.read_with(cx, |picker, _| assert_eq!(picker.delegate.tab, Tab::Actions));
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.tab, Tab::Actions)
+        });
         switch(cx);
         picker.read_with(cx, |picker, _| assert_eq!(picker.delegate.tab, Tab::All));
     }
@@ -1674,7 +1765,9 @@ mod tests {
         let (picker, modal, cx) =
             open_search(vec![Box::new(NextTab), Box::new(PreviousTab)], cx).await;
 
-        picker.update_in(cx, |picker, window, cx| picker.set_query("next tab", window, cx));
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("next tab", window, cx)
+        });
         cx.run_until_parked();
         assert_eq!(
             rows(&picker, cx),
@@ -1689,7 +1782,9 @@ mod tests {
         });
         picker.update_in(cx, |picker, window, cx| picker.set_query("", window, cx));
         cx.run_until_parked();
-        picker.read_with(cx, |picker, _| assert_eq!(picker.delegate.tab, Tab::Actions));
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.tab, Tab::Actions)
+        });
         assert_eq!(
             rows(&picker, cx),
             vec![
@@ -1698,6 +1793,87 @@ mod tests {
             ],
             "with an empty query the Actions tab lists every action"
         );
+    }
+
+    #[gpui::test]
+    async fn test_selection_stays_on_its_symbol_as_results_arrive(cx: &mut TestAppContext) {
+        init_test(cx);
+        let symbols = Arc::new(Mutex::new(vec![
+            symbol(
+                "Shape",
+                lsp::SymbolKind::INTERFACE,
+                path!("/dir/shapes.rs"),
+                2,
+            ),
+            symbol(
+                "shape_area",
+                lsp::SymbolKind::FUNCTION,
+                path!("/dir/shapes.rs"),
+                9,
+            ),
+        ]));
+        let (picker, modal, cx) = open_search_with_symbols(Vec::new(), symbols.clone(), cx).await;
+        modal.update_in(cx, |modal, window, cx| {
+            for _ in 0..3 {
+                modal.next_tab(&NextTab, window, cx);
+            }
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("shape", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.tab, Tab::Symbols)
+        });
+        let index = rows(&picker, cx)
+            .iter()
+            .position(|row| row == "symbol shape_area")
+            .expect("shape_area is listed");
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.set_selected_index(index, window, cx)
+        });
+
+        // The language server's next answer has a symbol that ranks above it.
+        symbols.lock().expect("symbols are not poisoned").insert(
+            0,
+            symbol(
+                "shape",
+                lsp::SymbolKind::FUNCTION,
+                path!("/dir/shapes.rs"),
+                12,
+            ),
+        );
+        picker.update_in(cx, |picker, window, cx| picker.refresh(window, cx));
+        cx.run_until_parked();
+        let rows = rows(&picker, cx);
+        let selected_index = picker.read_with(cx, |picker, _| picker.delegate.selected_index);
+        assert!(rows.contains(&"symbol shape".to_string()), "{rows:?}");
+        assert_eq!(
+            rows.get(selected_index).map(String::as_str),
+            Some("symbol shape_area"),
+            "the selection stays on the symbol it was moved to"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_path_query_matches_symbols_once_named(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (picker, _modal, cx) = open_search(Vec::new(), cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("shapes::", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            rows(&picker, cx)
+                .iter()
+                .all(|row| !row.starts_with("symbol ")),
+            "a path without a name after it matches no symbols"
+        );
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("shapes::area", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(rows(&picker, cx).contains(&"symbol shape_area".to_string()));
     }
 
     #[gpui::test]

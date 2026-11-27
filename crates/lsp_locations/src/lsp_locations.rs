@@ -437,11 +437,11 @@ impl PopupPlacement {
     /// Moves the placement to where the editor last drew the symbol. Returns
     /// whether it moved.
     fn update(&mut self, cx: &App) -> bool {
-        let Some(center) = self
-            .editor
-            .upgrade()
-            .and_then(|editor| editor.read(cx).window_position_of_anchor(self.symbol_position))
-        else {
+        let Some(center) = self.editor.upgrade().and_then(|editor| {
+            editor
+                .read(cx)
+                .window_position_of_anchor(self.symbol_position)
+        }) else {
             return false;
         };
         let previous = (self.left, self.line_top);
@@ -583,8 +583,10 @@ impl Presentation {
 
         let multi_buffer = editor.buffer().read(cx);
         let snapshot = multi_buffer.snapshot(cx);
-        let (word_range, _) =
-            snapshot.surrounding_word(editor::ToOffset::to_offset(&symbol_position, &snapshot), None);
+        let (word_range, _) = snapshot.surrounding_word(
+            editor::ToOffset::to_offset(&symbol_position, &snapshot),
+            None,
+        );
         let symbol_name = snapshot.text_for_range(word_range).collect::<String>();
         let symbol_name = symbol_name.trim();
 
@@ -653,6 +655,13 @@ fn declaration_kind(declaration: &Location, cx: &App) -> Option<&'static str> {
 }
 
 fn outline_item_kind(text: &str, parent: Option<&str>, is_go: bool) -> Option<&'static str> {
+    let in_type_body = parent.is_some_and(|parent| {
+        let parent = parent.trim_start();
+        parent.starts_with("impl")
+            || parent.contains("trait ")
+            || parent.contains("interface ")
+            || parent.contains("class ")
+    });
     let mut tokens = text.split_whitespace().peekable();
     while let Some(token) = tokens.next() {
         let kind = match token {
@@ -663,22 +672,23 @@ fn outline_item_kind(text: &str, parent: Option<&str>, is_go: bool) -> Option<&'
             "interface" => "Interface",
             "class" => "Class",
             "fn" | "func" | "function" | "def" => {
-                let is_method = parent.is_some_and(|parent| {
-                    let parent = parent.trim_start();
-                    parent.starts_with("impl")
-                        || parent.contains("trait ")
-                        || parent.contains("interface ")
-                        || parent.contains("class ")
-                }) || (token == "func" && tokens.peek().is_some_and(|next| next.starts_with('(')));
+                let is_method = in_type_body
+                    || (token == "func" && tokens.peek().is_some_and(|next| next.starts_with('(')));
                 if is_method { "Method" } else { "Function" }
             }
+            // A modifier of a class's member, like TypeScript's `static foo()`.
+            "static" if in_type_body => continue,
             "type" => match tokens.nth(1) {
                 Some("struct") => "Struct",
                 Some("interface") => "Interface",
                 _ if is_go => "Type",
                 _ => "Type alias",
             },
-            "const" if tokens.peek().is_some_and(|next| *next == "fn" || *next == "unsafe") => {
+            "const"
+                if tokens
+                    .peek()
+                    .is_some_and(|next| *next == "fn" || *next == "unsafe") =>
+            {
                 continue;
             }
             "const" => "Constant",
@@ -823,7 +833,16 @@ impl LspLocationsPicker {
                         _ => Presentation::Modal,
                     };
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        Self::new(kind, matches, project, editor, None, presentation, window, cx)
+                        Self::new(
+                            kind,
+                            matches,
+                            project,
+                            editor,
+                            None,
+                            presentation,
+                            window,
+                            cx,
+                        )
                     });
                 })
                 .log_err();
@@ -895,7 +914,9 @@ impl LspLocationsPicker {
             // list is only as tall as its rows once it is drawn; after that
             // frame, place the popup for both.
             cx.on_next_frame(window, |_, window, cx| {
-                cx.on_next_frame(window, |this, window, cx| this.update_popup_anchor(window, cx));
+                cx.on_next_frame(window, |this, window, cx| {
+                    this.update_popup_anchor(window, cx)
+                });
             });
         }
 
@@ -1197,7 +1218,7 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
         // code instead.
         let end_row = snapshot.offset_to_point(end_offset).row;
         let first_row = row;
-        while row < end_row && is_preamble_line(&line_text(snapshot, row)) {
+        while row < end_row && is_preamble_line(snapshot, row) {
             row += 1;
         }
         if row != first_row {
@@ -1252,15 +1273,40 @@ fn line_text(snapshot: &language::BufferSnapshot, row: u32) -> String {
         .collect()
 }
 
-/// Whether `line` is blank or only a comment, attribute or annotation: what a
-/// server may include of the lines above an item when reporting its range.
-fn is_preamble_line(line: &str) -> bool {
-    let line = line.trim();
-    line.is_empty()
-        || line == "#"
-        || ["//", "/*", "*", "#[", "#!", "# ", "@", "--"]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
+/// Whether line `row` is blank or starts with a comment, attribute or
+/// annotation: what a server may include of the lines above an item when
+/// reporting its range. This goes by the syntax tree, not the text, as code
+/// can start like a comment does (C's `*out = 0;`, Lua's `--`).
+fn is_preamble_line(snapshot: &language::BufferSnapshot, row: u32) -> bool {
+    let line = line_text(snapshot, row);
+    let code = line.trim_start();
+    if code.is_empty() {
+        return true;
+    }
+    let start = snapshot.point_to_offset(Point::new(row, (line.len() - code.len()) as u32));
+    let Some(layer) = snapshot.syntax_layer_at(start) else {
+        return false;
+    };
+    let is_preamble = |kind: &str| {
+        kind.contains("comment")
+            || kind.starts_with("attribute")
+            || kind.ends_with("attribute_item")
+            || kind.ends_with("annotation")
+            || kind == "decorator"
+    };
+    let mut node = layer.node().descendant_for_byte_range(start, start + 1);
+    // A comment can start on an earlier line; anything else the line starts
+    // with starts where its code does.
+    if node.is_some_and(|node| is_preamble(node.kind())) {
+        return true;
+    }
+    while let Some(current) = node.filter(|node| node.start_byte() == start) {
+        if is_preamble(current.kind()) {
+            return true;
+        }
+        node = current.parent();
+    }
+    false
 }
 
 /// The syntax highlights of line `row` with its indentation trimmed, relative
@@ -1384,6 +1430,14 @@ impl PickerDelegate for LspLocationsDelegate {
         self.popup_header
             .as_ref()
             .is_some_and(|header| !header.chooser)
+    }
+
+    fn persistence_name(&self) -> &'static str {
+        if self.popup_header.is_some() {
+            "lsp locations popup"
+        } else {
+            Self::name()
+        }
     }
 
     fn set_selected_index(
@@ -1572,8 +1626,13 @@ impl LspLocationsDelegate {
     fn update_syntax_highlights(&mut self, buffer: &Entity<Buffer>, cx: &App) {
         let snapshot = buffer.read(cx).snapshot();
         for location_match in &mut self.all_matches {
-            if location_match.buffer == *buffer {
-                let row = location_match.anchor_range.start.to_point(&snapshot).row;
+            if location_match.buffer != *buffer {
+                continue;
+            }
+            // The row keeps the text it had when the query ran, so a line
+            // edited since (say, by a formatter) keeps highlights that fit it.
+            let row = location_match.anchor_range.start.to_point(&snapshot).row;
+            if line_text(&snapshot, row).trim_start() == location_match.display_text {
                 location_match.syntax_highlights = line_syntax_highlights(&snapshot, row);
             }
         }
@@ -1660,7 +1719,8 @@ impl LspLocationsDelegate {
             });
         // Columns are sized in characters of the small UI label font.
         let file_column_width = rems(self.max_file_name_len.clamp(4, 40) as f32 * 0.45 + 0.25);
-        let line_column_width = rems((self.max_line_number.max(1).ilog10() + 1) as f32 * 0.45 + 0.25);
+        let line_column_width =
+            rems((self.max_line_number.max(1).ilog10() + 1) as f32 * 0.45 + 0.25);
         ListItem::new(ix)
             .spacing(ListItemSpacing::Sparse)
             .inset(true)
@@ -1740,8 +1800,10 @@ fn render_chooser_row(
                 )
                 .child(
                     div().min_w_0().truncate().child(
-                        StyledText::new(text)
-                            .with_default_highlights(&text_style, [(location_range, location_style)]),
+                        StyledText::new(text).with_default_highlights(
+                            &text_style,
+                            [(location_range, location_style)],
+                        ),
                     ),
                 ),
         )
@@ -1774,17 +1836,18 @@ fn chooser_label_range(line: &str) -> Range<usize> {
             rest.find(' ')
         } else if rest.starts_with("impl<") {
             let mut depth = 0usize;
-            rest.char_indices()
-                .skip(4)
-                .find_map(|(index, character)| {
-                    match character {
-                        '<' => depth += 1,
-                        '>' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                    (depth == 0).then_some(index + 1)
-                })
-        } else if rest.starts_with("impl ") || rest.starts_with("type ") || rest.starts_with("func ") {
+            rest.char_indices().skip(4).find_map(|(index, character)| {
+                match character {
+                    '<' => depth += 1,
+                    '>' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                (depth == 0).then_some(index + 1)
+            })
+        } else if rest.starts_with("impl ")
+            || rest.starts_with("type ")
+            || rest.starts_with("func ")
+        {
             Some(4)
         } else {
             None
@@ -1805,7 +1868,11 @@ fn chooser_label_range(line: &str) -> Range<usize> {
             end = start + stripped.trim_end().len();
         }
     }
-    if end <= start { 0..line.len() } else { start..end }
+    if end <= start {
+        0..line.len()
+    } else {
+        start..end
+    }
 }
 
 /// Labels each path by its file name, adding parent directories only where
@@ -1982,6 +2049,106 @@ mod tests {
             active_picker(&mut cx).is_some(),
             "multiple references should open the picker"
         );
+    }
+
+    #[gpui::test]
+    async fn test_popup_keeps_its_own_layout(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.update(|_window, cx| cx.set_global(db::AppDatabase::test_new()));
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(async move |_params, _| {
+                Ok(None)
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+
+        open(&mut cx, LspPickerKind::References);
+        active_picker(&mut cx).expect("the references picker should open");
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.run_until_parked();
+        let workspace = cx.workspace.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+        });
+
+        let editor = cx.editor.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                LspLocationsPicker::open(
+                    LspPickerKind::References,
+                    true,
+                    editor,
+                    workspace,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let popup = active_picker(&mut cx).expect("the references popup should open");
+        place_popup(&mut cx);
+        assert_eq!(
+            cx.update(|_window, cx| popup.read(cx).picker.read(cx).preview_layout()),
+            Some(PreviewLayout::Below),
+            "hiding the picker's preview leaves the popup's below its list"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_rows_keep_highlights_that_fit_them(cx: &mut TestAppContext) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+        open(&mut cx, LspPickerKind::References);
+        let modal = active_picker(&mut cx).expect("multiple references should open the picker");
+
+        // Something else, a formatter say, lengthens a listed line while the
+        // picker is open, and the file is parsed again.
+        cx.update_buffer(|buffer, cx| {
+            buffer.edit(
+                [(Point::new(2, 4)..Point::new(2, 4), "let unused = 1; ")],
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update(|_window, cx| {
+            for location_match in &modal.read(cx).picker.read(cx).delegate.all_matches {
+                assert!(
+                    location_match
+                        .syntax_highlights
+                        .iter()
+                        .all(|(range, _)| range.end <= location_match.display_text.len()),
+                    "the highlights of {:?} fit its text",
+                    location_match.display_text
+                );
+            }
+        });
     }
 
     #[gpui::test]
@@ -2186,14 +2353,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_preamble_lines() {
-        for line in ["", "  // Implementing Tr", "/// Docs", " * more", "#[cfg(test)]", "@Override"] {
-            assert!(is_preamble_line(line), "{line:?} is a preamble line");
-        }
-        for line in ["impl Tr for A {", "fn main() {", "#define LIMIT 3", "class A:"] {
-            assert!(!is_preamble_line(line), "{line:?} is code");
-        }
+    #[gpui::test]
+    fn test_preamble_lines(cx: &mut TestAppContext) {
+        let text = [
+            "",
+            "  // Implementing Tr",
+            "/// Docs",
+            "/* A block",
+            " * comment */",
+            "#[cfg(test)]",
+            "fn set(out: &mut i32) {",
+            "    *out = 1;",
+            "}",
+        ]
+        .join("\n");
+        let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(language::rust_lang(), cx));
+        cx.run_until_parked();
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let preamble_rows = (0..=snapshot.max_point().row)
+            .filter(|row| is_preamble_line(&snapshot, *row))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            preamble_rows,
+            [0, 1, 2, 3, 4, 5],
+            "blank lines, comments and attributes, but not code that starts like a comment"
+        );
     }
 
     #[gpui::test]
@@ -2277,30 +2461,69 @@ mod tests {
             label("impl<T: DatabaseAsync> Database for AsyncDb<T> {"),
             "Database for AsyncDb<T>"
         );
-        assert_eq!(label("impl Database for BenchmarkDB {"), "Database for BenchmarkDB");
+        assert_eq!(
+            label("impl Database for BenchmarkDB {"),
+            "Database for BenchmarkDB"
+        );
         assert_eq!(
             label("impl<CTX, INSP> InspectorEvmTr for CustomEvm<CTX, INSP>"),
             "InspectorEvmTr for CustomEvm<CTX, INSP>"
         );
-        assert_eq!(label("unsafe impl Send for Handle where"), "Send for Handle");
+        assert_eq!(
+            label("unsafe impl Send for Handle where"),
+            "Send for Handle"
+        );
         assert_eq!(label("type Square struct {"), "Square");
         assert_eq!(label("pub(crate) struct Cmd {"), "struct Cmd");
     }
 
     #[test]
     fn test_outline_item_kind() {
-        assert_eq!(outline_item_kind("pub trait Database", None, false), Some("Trait"));
-        assert_eq!(outline_item_kind("pub(crate) struct Cmd", None, false), Some("Struct"));
+        assert_eq!(
+            outline_item_kind("pub trait Database", None, false),
+            Some("Trait")
+        );
+        assert_eq!(
+            outline_item_kind("pub(crate) struct Cmd", None, false),
+            Some("Struct")
+        );
         assert_eq!(
             outline_item_kind("fn basic", Some("pub trait Database"), false),
             Some("Method")
         );
-        assert_eq!(outline_item_kind("pub const fn get", None, false), Some("Function"));
-        assert_eq!(outline_item_kind("pub const MAX", None, false), Some("Constant"));
-        assert_eq!(outline_item_kind("pub balance", Some("pub struct AccountInfo"), false), Some("Field"));
-        assert_eq!(outline_item_kind("Analysis", Some("pub enum BenchName"), false), Some("Variant"));
-        assert_eq!(outline_item_kind("func (s Square) Area", None, true), Some("Method"));
-        assert_eq!(outline_item_kind("type Shape interface", None, true), Some("Interface"));
+        assert_eq!(
+            outline_item_kind("pub const fn get", None, false),
+            Some("Function")
+        );
+        assert_eq!(
+            outline_item_kind("pub const MAX", None, false),
+            Some("Constant")
+        );
+        assert_eq!(
+            outline_item_kind("pub balance", Some("pub struct AccountInfo"), false),
+            Some("Field")
+        );
+        assert_eq!(
+            outline_item_kind("Analysis", Some("pub enum BenchName"), false),
+            Some("Variant")
+        );
+        assert_eq!(
+            outline_item_kind("func (s Square) Area", None, true),
+            Some("Method")
+        );
+        assert_eq!(
+            outline_item_kind("type Shape interface", None, true),
+            Some("Interface")
+        );
+        assert_eq!(
+            outline_item_kind("pub static COUNTER", None, false),
+            Some("Static")
+        );
+        assert_eq!(
+            outline_item_kind("static create ( )", Some("class Factory"), false),
+            None,
+            "a class's static method is not a static variable"
+        );
     }
 
     #[test]

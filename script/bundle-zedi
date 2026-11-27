@@ -20,11 +20,12 @@ if [[ "${1:-}" == "--no-install" ]]; then
     install=false
 fi
 
-channel=$(<crates/zed/RELEASE_CHANNEL)
-if [[ "$channel" != "stable" ]]; then
-    echo "crates/zed/RELEASE_CHANNEL must be \"stable\" for Zedi, found \"$channel\"" >&2
-    exit 1
-fi
+# Zedi.app is built for the stable channel. crates/zed/RELEASE_CHANNEL stays
+# "dev", like upstream, so that `cargo run` builds are dev builds: they keep
+# their own database and skip the single-instance check, so they run next to
+# the installed Zedi instead of handing their arguments to it.
+channel=stable
+export ZED_RELEASE_CHANNEL=$channel
 
 if [[ "$(cargo bundle --help 2>&1 | head -n 1 || true)" != "cargo-bundle v0.6.1-zed" ]]; then
     cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy

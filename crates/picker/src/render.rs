@@ -495,7 +495,7 @@ impl<D: PickerDelegate> Picker<D> {
             let centered =
                 Shape::centered_and_relative(pos, self.preview_layout_rendered(window), window);
             persistence::store_shape_for_this_layout(
-                D::name(),
+                self.delegate.persistence_name(),
                 self.preview_layout(),
                 centered,
                 window,

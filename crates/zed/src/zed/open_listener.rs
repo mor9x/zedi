@@ -4,7 +4,7 @@ use agent_ui::ExternalSourcePrompt;
 use anyhow::{Context as _, Result, anyhow};
 use cli::{CliRequest, CliResponse, CliResponseSink};
 use cli::{IpcHandshake, ipc};
-use client::{ZedLink, parse_zed_link};
+use client::{ZED_URL_SCHEME, ZedLink, parse_zed_link};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use fs::Fs;
@@ -155,6 +155,15 @@ impl OpenRequest {
         }
 
         for url in request.urls {
+            // Zedi registers its own scheme, leaving `zed://` links to official
+            // Zed; its links are otherwise Zed's.
+            let url = match url
+                .strip_prefix(ZED_URL_SCHEME)
+                .and_then(|rest| rest.strip_prefix("://"))
+            {
+                Some(rest) => format!("zed://{rest}"),
+                None => url,
+            };
             if let Some(server_name) = url.strip_prefix("zed-cli://") {
                 this.kind = Some(OpenRequestKind::CliConnection(connect_to_cli(server_name)?));
             } else if let Some(action_index) = url.strip_prefix("zed-dock-action://") {
@@ -1767,6 +1776,48 @@ mod tests {
                 "expected is_focus_app_only for {url}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_parse_urls_in_own_scheme(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+
+        let url = format!("{ZED_URL_SCHEME}://settings");
+        let request = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec![url.clone()],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap()
+        });
+        assert!(
+            matches!(
+                request.kind,
+                Some(OpenRequestKind::Setting { setting_path: None })
+            ),
+            "expected the settings for {url}, got {:?}",
+            request.kind
+        );
+
+        let url = format!("{ZED_URL_SCHEME}://channel/zedi-123");
+        let request = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec![url.clone()],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            request.join_channel,
+            Some(123),
+            "expected to join the channel of {url}"
+        );
     }
 
     #[gpui::test]

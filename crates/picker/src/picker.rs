@@ -229,6 +229,12 @@ pub trait PickerDelegate: Sized + 'static {
     fn confirm_on_double_click(&self) -> bool {
         false
     }
+    /// The key the picker's layout and size are saved under, [`Self::name`]
+    /// unless a delegate shown in two ways (as a modal and as a popup, say)
+    /// keeps each way's layout and size apart.
+    fn persistence_name(&self) -> &'static str {
+        Self::name()
+    }
 
     // Allows binding some optional effect to when the selection changes.
     fn selected_index_changed(
@@ -613,16 +619,19 @@ impl<D: PickerDelegate> Picker<D> {
     ) -> Self {
         let element_container = Self::create_element_container(container);
         if let Some(preview) = &mut preview {
-            preview.layout = persistence::load_last_preview_layout(D::name(), cx)
+            preview.layout = persistence::load_last_preview_layout(delegate.persistence_name(), cx)
                 .log_err()
                 .flatten()
                 .unwrap_or_default();
         };
         let has_preview = preview.is_some();
-        let persisted_shape =
-            persistence::try_load_shape(D::name(), preview.as_ref().map(|p| p.layout), cx)
-                .log_err()
-                .flatten();
+        let persisted_shape = persistence::try_load_shape(
+            delegate.persistence_name(),
+            preview.as_ref().map(|p| p.layout),
+            cx,
+        )
+        .log_err()
+        .flatten();
         // Every picker opens at the standard "simple" size: a fixed width and a
         // standard max height it shrinks below when there's little content.
         // Showing a preview expands it to the larger "telescope" size (see
@@ -1634,7 +1643,8 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
-    fn preview_layout(&self) -> Option<preview::Layout> {
+    /// Where the preview is shown, for a picker that has one.
+    pub fn preview_layout(&self) -> Option<preview::Layout> {
         self.preview.as_ref().map(|p| p.layout)
     }
     fn is_auto_vertical(&self, window: &Window) -> bool {
@@ -1673,18 +1683,20 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let has_chosen_layout = persistence::load_last_preview_layout(D::name(), cx)
-            .log_err()
-            .flatten()
-            .is_some();
+        let has_chosen_layout =
+            persistence::load_last_preview_layout(self.delegate.persistence_name(), cx)
+                .log_err()
+                .flatten()
+                .is_some();
         if !has_chosen_layout {
             self.set_preview_layout(layout, window, cx);
         }
         let current_layout = self.preview_layout().unwrap_or(preview::Layout::Hidden);
-        let has_saved_size = persistence::try_load_shape(D::name(), current_layout, cx)
-            .log_err()
-            .flatten()
-            .is_some();
+        let has_saved_size =
+            persistence::try_load_shape(self.delegate.persistence_name(), current_layout, cx)
+                .log_err()
+                .flatten()
+                .is_some();
         let default_shape = shape::Centered {
             width: RelativeWidth::rems(width),
             height: shape::RelativeHeight::rems(height),
@@ -1730,11 +1742,8 @@ impl<D: PickerDelegate> Picker<D> {
                 .get()
                 .map(|results| results.size.height)
                 .unwrap_or_else(|| {
-                    self.shape.results_height(
-                        preview::Layout::Below,
-                        &self.size_bounds,
-                        window,
-                    )
+                    self.shape
+                        .results_height(preview::Layout::Below, &self.size_bounds, window)
                 }),
         )
     }
@@ -1774,7 +1783,11 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        persistence::store_last_layout(D::name(), self.preview.as_ref().map(|_| layout), cx);
+        persistence::store_last_layout(
+            self.delegate.persistence_name(),
+            self.preview.as_ref().map(|_| layout),
+            cx,
+        );
 
         let Some(preview) = &mut self.preview else {
             return;
@@ -1786,7 +1799,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
         // Restore the size the user last left this layout at, or fall back to the
         // layout's default (simple when hidden, larger when a preview is shown).
-        self.shape = persistence::try_load_shape(D::name(), layout, cx)
+        self.shape = persistence::try_load_shape(self.delegate.persistence_name(), layout, cx)
             .log_err()
             .flatten()
             .unwrap_or_else(|| {
@@ -2178,11 +2191,10 @@ mod tests {
 
         let (picker, cx) = fitted_picker(200, None, cx);
         picker.update_in(cx, |picker, window, _cx| {
-            let shape_height = picker.shape.height(
-                Some(preview::Layout::Below),
-                &picker.size_bounds,
-                window,
-            );
+            let shape_height =
+                picker
+                    .shape
+                    .height(Some(preview::Layout::Below), &picker.size_bounds, window);
             let height = picker.rendered_size(window).height;
             assert!(
                 (height - shape_height).abs() < px(1.),
@@ -2233,7 +2245,10 @@ mod tests {
 
         drag_handle::<window_controls::Right>(point(px(80.), px(0.)), cx);
         picker.update_in(cx, |picker, window, _| {
-            assert_eq!(picker.rendered_size(window).width, size_before.width + px(80.));
+            assert_eq!(
+                picker.rendered_size(window).width,
+                size_before.width + px(80.)
+            );
             assert_eq!(
                 picker.horizontal_shift(window),
                 px(40.),
@@ -2267,16 +2282,14 @@ mod tests {
                 .shape
                 .preview_height(preview::Layout::Below, &picker.size_bounds, window)
         });
-        let height_before = picker.update_in(cx, |picker, window, _| {
-            picker.rendered_size(window).height
-        });
+        let height_before =
+            picker.update_in(cx, |picker, window, _| picker.rendered_size(window).height);
         drag_handle::<window_controls::Top>(point(px(0.), px(-50.)), cx);
         picker.update_in(cx, |picker, window, _| {
-            let preview = picker.shape.preview_height(
-                preview::Layout::Below,
-                &picker.size_bounds,
-                window,
-            );
+            let preview =
+                picker
+                    .shape
+                    .preview_height(preview::Layout::Below, &picker.size_bounds, window);
             assert_eq!(preview, preview_before + px(50.));
             assert_eq!(picker.rendered_size(window).height, height_before + px(50.));
         });

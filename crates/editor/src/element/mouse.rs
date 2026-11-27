@@ -181,12 +181,11 @@ impl EditorElement {
         });
 
         // In JetBrains' layout the button sits on the line number, so it only
-        // shows up over the line numbers, not next to the git diff strip.
+        // shows up where clicking sets a breakpoint: over a line's number, not
+        // next to the git diff strip or beside a soft-wrapped line's rest.
         let over_hover_button_area = !EditorElement::jetbrains_gutter(&position_map.snapshot, cx)
-            || editor
-                .gutter_dimensions
-                .line_numbers_column()
-                .contains(&(event.position.x - gutter_hitbox.origin.x));
+            || Self::line_number_breakpoint_position(editor, event.position, position_map, cx)
+                .is_some();
         let gutter_hover_button = if gutter_hovered
             && over_hover_button_area
             && !is_on_diff_review_button_row
@@ -579,24 +578,24 @@ impl EditorElement {
         });
     }
 
-    /// Where to toggle a breakpoint for a click on the line numbers, which
-    /// does that in JetBrains' layout: the start of the clicked line, when the
-    /// click was on the number of one of a file's lines.
+    /// Where a click at `position` on the line numbers toggles a breakpoint,
+    /// which it does in JetBrains' layout: the start of the clicked line, when
+    /// the click is on the number of one of a file's lines.
     fn line_number_breakpoint_position(
         editor: &Editor,
-        event: &MouseDownEvent,
+        position: gpui::Point<Pixels>,
         position_map: &PositionMap,
         cx: &App,
     ) -> Option<Anchor> {
         let snapshot = &position_map.snapshot;
         let column = editor.gutter_dimensions.line_numbers_column();
         if !Self::jetbrains_gutter(snapshot, cx)
-            || !column.contains(&(event.position.x - position_map.gutter_hitbox.origin.x))
+            || !column.contains(&(position.x - position_map.gutter_hitbox.origin.x))
         {
             return None;
         }
         let display_row = position_map
-            .point_for_position(event.position)
+            .point_for_position(position)
             .exact_unclipped
             .row();
         if display_row > snapshot.max_point().row() {
@@ -664,15 +663,19 @@ impl EditorElement {
             return;
         } else if gutter_hitbox.is_hovered(window)
             && let Some(breakpoint_position) =
-                Self::line_number_breakpoint_position(editor, event, position_map, cx)
+                Self::line_number_breakpoint_position(editor, event.position, position_map, cx)
         {
-            window.focus(&editor.focus_handle, cx);
-            editor.edit_breakpoint_at_anchor(
-                breakpoint_position,
-                Breakpoint::new_standard(),
-                BreakpointEditAction::Toggle,
-                cx,
-            );
+            // The second press of a double click would take the breakpoint
+            // the first one set away again.
+            if event.click_count == 1 {
+                window.focus(&editor.focus_handle, cx);
+                editor.edit_breakpoint_at_anchor(
+                    breakpoint_position,
+                    Breakpoint::new_standard(),
+                    BreakpointEditAction::Toggle,
+                    cx,
+                );
+            }
             cx.notify();
             return;
         } else if gutter_hitbox.is_hovered(window) {

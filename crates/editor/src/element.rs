@@ -5530,104 +5530,110 @@ impl EditorElement {
         let gutter_mask = strip_on_right.then(|| ContentMask {
             bounds: layout.gutter_hitbox.bounds,
         });
-        window.paint_layer(|window| window.with_content_mask(gutter_mask, |window| {
-            for (hunk, hitbox) in &layout.display_hunks {
-                let hunk_to_paint = match hunk {
-                    DisplayDiffHunk::Folded { .. } => {
-                        let hunk_bounds = Self::diff_hunk_bounds(
-                            layout.position_map.scroll_position,
-                            line_height,
-                            layout.gutter_hitbox.bounds,
-                            hunk,
-                            &layout.position_map.snapshot,
-                            cx,
-                        );
-                        Some((
-                            hunk_bounds,
-                            cx.theme().colors().version_control_modified,
-                            Corners::all(px(0.)),
-                            DiffHunkStatus::modified_none(),
-                        ))
-                    }
-                    DisplayDiffHunk::Unfolded {
-                        status,
-                        display_row_range,
-                        ..
-                    } => hitbox.as_ref().map(|hunk_hitbox| {
-                        let color = match split_side {
-                            Some(SplitSide::Left) => cx.theme().colors().version_control_deleted,
-                            Some(SplitSide::Right) => cx.theme().colors().version_control_added,
-                            None => match status.kind {
-                                DiffHunkStatusKind::Added => {
-                                    cx.theme().colors().version_control_added
-                                }
-                                DiffHunkStatusKind::Modified => {
-                                    cx.theme().colors().version_control_modified
-                                }
-                                DiffHunkStatusKind::Deleted => {
+        window.paint_layer(|window| {
+            window.with_content_mask(gutter_mask, |window| {
+                for (hunk, hitbox) in &layout.display_hunks {
+                    let hunk_to_paint = match hunk {
+                        DisplayDiffHunk::Folded { .. } => {
+                            let hunk_bounds = Self::diff_hunk_bounds(
+                                layout.position_map.scroll_position,
+                                line_height,
+                                layout.gutter_hitbox.bounds,
+                                hunk,
+                                &layout.position_map.snapshot,
+                                cx,
+                            );
+                            Some((
+                                hunk_bounds,
+                                cx.theme().colors().version_control_modified,
+                                Corners::all(px(0.)),
+                                DiffHunkStatus::modified_none(),
+                            ))
+                        }
+                        DisplayDiffHunk::Unfolded {
+                            status,
+                            display_row_range,
+                            ..
+                        } => hitbox.as_ref().map(|hunk_hitbox| {
+                            let color = match split_side {
+                                Some(SplitSide::Left) => {
                                     cx.theme().colors().version_control_deleted
                                 }
-                            },
-                        };
-                        match status.kind {
-                            DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
-                                Bounds::new(
-                                    point(
-                                        if strip_on_right {
-                                            hunk_hitbox.origin.x
-                                        } else {
-                                            hunk_hitbox.origin.x - hunk_hitbox.size.width
-                                        },
-                                        hunk_hitbox.origin.y,
+                                Some(SplitSide::Right) => cx.theme().colors().version_control_added,
+                                None => match status.kind {
+                                    DiffHunkStatusKind::Added => {
+                                        cx.theme().colors().version_control_added
+                                    }
+                                    DiffHunkStatusKind::Modified => {
+                                        cx.theme().colors().version_control_modified
+                                    }
+                                    DiffHunkStatusKind::Deleted => {
+                                        cx.theme().colors().version_control_deleted
+                                    }
+                                },
+                            };
+                            match status.kind {
+                                DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
+                                    Bounds::new(
+                                        point(
+                                            if strip_on_right {
+                                                hunk_hitbox.origin.x
+                                            } else {
+                                                hunk_hitbox.origin.x - hunk_hitbox.size.width
+                                            },
+                                            hunk_hitbox.origin.y,
+                                        ),
+                                        size(hunk_hitbox.size.width * 2., hunk_hitbox.size.height),
                                     ),
-                                    size(hunk_hitbox.size.width * 2., hunk_hitbox.size.height),
+                                    color,
+                                    Corners::all(1. * line_height),
+                                    *status,
                                 ),
-                                color,
-                                Corners::all(1. * line_height),
-                                *status,
-                            ),
-                            _ => (hunk_hitbox.bounds, color, Corners::all(px(0.)), *status),
-                        }
-                    }),
-                };
+                                _ => (hunk_hitbox.bounds, color, Corners::all(px(0.)), *status),
+                            }
+                        }),
+                    };
 
-                if let Some((hunk_bounds, background_color, corner_radii, status)) = hunk_to_paint {
-                    // Flatten the background color with the editor color to prevent
-                    // elements below transparent hunks from showing through
-                    let flattened_background_color = cx
-                        .theme()
-                        .colors()
-                        .editor_background
-                        .blend(background_color);
-
-                    if !self.diff_hunk_hollow(status, cx) {
-                        window.paint_quad(quad(
-                            hunk_bounds,
-                            corner_radii,
-                            flattened_background_color,
-                            Edges::default(),
-                            transparent_black(),
-                            BorderStyle::default(),
-                        ));
-                    } else {
-                        let flattened_unstaged_background_color = cx
+                    if let Some((hunk_bounds, background_color, corner_radii, status)) =
+                        hunk_to_paint
+                    {
+                        // Flatten the background color with the editor color to prevent
+                        // elements below transparent hunks from showing through
+                        let flattened_background_color = cx
                             .theme()
                             .colors()
                             .editor_background
-                            .blend(background_color.opacity(0.3));
+                            .blend(background_color);
 
-                        window.paint_quad(quad(
-                            hunk_bounds,
-                            corner_radii,
-                            flattened_unstaged_background_color,
-                            Edges::all(px(1.0)),
-                            flattened_background_color,
-                            BorderStyle::Solid,
-                        ));
+                        if !self.diff_hunk_hollow(status, cx) {
+                            window.paint_quad(quad(
+                                hunk_bounds,
+                                corner_radii,
+                                flattened_background_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::default(),
+                            ));
+                        } else {
+                            let flattened_unstaged_background_color = cx
+                                .theme()
+                                .colors()
+                                .editor_background
+                                .blend(background_color.opacity(0.3));
+
+                            window.paint_quad(quad(
+                                hunk_bounds,
+                                corner_radii,
+                                flattened_unstaged_background_color,
+                                Edges::all(px(1.0)),
+                                flattened_background_color,
+                                BorderStyle::Solid,
+                            ));
+                        }
                     }
                 }
-            }
-        }));
+            })
+        });
     }
 
     const DEFAULT_STRIP_WIDTH_RATIO: f32 = 0.275;
