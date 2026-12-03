@@ -3138,6 +3138,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipboard_history"
+version = "0.1.0"
+dependencies = [
+ "db",
+ "editor",
+ "fuzzy",
+ "gpui",
+ "language",
+ "picker",
+ "picker_preview",
+ "project",
+ "release_channel",
+ "semver",
+ "serde_json",
+ "settings",
+ "text",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "clock"
 version = "0.1.0"
 dependencies = [
@@ -15058,6 +15082,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "recent_locations"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "db",
+ "editor",
+ "file_icons",
+ "futures 0.3.34",
+ "fuzzy",
+ "gpui",
+ "language",
+ "lsp_locations",
+ "picker",
+ "picker_preview",
+ "project",
+ "release_channel",
+ "semver",
+ "serde_json",
+ "settings",
+ "text",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "recent_projects"
 version = "0.1.0"
 dependencies = [
@@ -22782,6 +22834,7 @@ dependencies = [
  "clap",
  "cli",
  "client",
+ "clipboard_history",
  "clock",
  "codestral",
  "collab_ui",
@@ -22869,6 +22922,7 @@ dependencies = [
  "prompt_store",
  "proto",
  "rayon",
+ "recent_locations",
  "recent_projects",
  "release_channel",
  "remote",

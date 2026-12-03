@@ -20,18 +20,19 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, Point, StyledText, Subscription, Task, TextStyle,
     WeakEntity, Window, actions, anchored, canvas, point, relative,
 };
-use language::SymbolKind;
+use language::{Buffer, SymbolKind, ToPoint as _};
 use ordered_float::OrderedFloat;
 use picker::{ErasedEditor, Picker, PickerDelegate};
 use project::{
     Candidates, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
     lsp_store::SymbolLocation,
+    search::{SearchQuery, SearchResult},
 };
 use settings::Settings;
 use theme::ActiveTheme;
 use theme_settings::ThemeSettings;
 use ui::{Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
-use util::{ResultExt, post_inc, rel_path::RelPath};
+use util::{ResultExt, paths::PathMatcher, post_inc, rel_path::RelPath};
 use workspace::{DismissDecision, ModalView, Workspace};
 
 actions!(
@@ -57,6 +58,8 @@ const WINDOW_MARGIN: Pixels = px(8.);
 const MAX_RECENT_FILES: usize = 20;
 const MAX_TAB_RESULTS: usize = 100;
 const MAX_GROUP_RESULTS_IN_ALL_TAB: usize = 8;
+/// How much of a long line a text match shows, around the match.
+const MAX_TEXT_LINE_LEN: usize = 300;
 
 pub fn init(cx: &mut App) {
     cx.observe_new(
@@ -110,10 +113,18 @@ enum Tab {
     Files,
     Symbols,
     Actions,
+    Text,
 }
 
 impl Tab {
-    const ORDER: [Tab; 5] = [Tab::All, Tab::Types, Tab::Files, Tab::Symbols, Tab::Actions];
+    const ORDER: [Tab; 6] = [
+        Tab::All,
+        Tab::Types,
+        Tab::Files,
+        Tab::Symbols,
+        Tab::Actions,
+        Tab::Text,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -122,6 +133,7 @@ impl Tab {
             Tab::Files => "Files",
             Tab::Symbols => "Symbols",
             Tab::Actions => "Actions",
+            Tab::Text => "Text",
         }
     }
 
@@ -381,11 +393,82 @@ struct FileEntry {
     positions: Vec<usize>,
 }
 
+/// A line of a project file with the query in it, for the Text tab.
+struct TextMatch {
+    path: ProjectPath,
+    buffer: Entity<Buffer>,
+    position: language::Anchor,
+    line_number: u32,
+    /// The line, without its indentation, or the part of a long line around
+    /// the match.
+    line: String,
+    match_range: std::ops::Range<usize>,
+}
+
+impl TextMatch {
+    fn from_search_result(
+        buffer: &Entity<Buffer>,
+        ranges: &[std::ops::Range<language::Anchor>],
+        cx: &App,
+    ) -> Vec<Self> {
+        let snapshot = buffer.read(cx).snapshot();
+        let Some(file) = snapshot.file() else {
+            return Vec::new();
+        };
+        let path = ProjectPath {
+            worktree_id: file.worktree_id(cx),
+            path: file.path().clone(),
+        };
+        ranges
+            .iter()
+            .map(|range| {
+                let start = range.start.to_point(&snapshot);
+                let end = range.end.to_point(&snapshot);
+                let row = start.row;
+                let line = snapshot
+                    .text_for_range(
+                        language::Point::new(row, 0)
+                            ..language::Point::new(row, snapshot.line_len(row)),
+                    )
+                    .collect::<String>();
+                let indent = line.len() - line.trim_start().len();
+                let line = &line[indent..];
+                let match_start = (start.column as usize)
+                    .saturating_sub(indent)
+                    .min(line.len());
+                let match_end = if end.row == row {
+                    (end.column as usize).saturating_sub(indent)
+                } else {
+                    line.len()
+                };
+                let match_end = match_end.clamp(match_start, line.len());
+                let shown_start = if line.len() > MAX_TEXT_LINE_LEN {
+                    line.floor_char_boundary(match_start.saturating_sub(MAX_TEXT_LINE_LEN / 3))
+                } else {
+                    0
+                };
+                let shown_end =
+                    line.ceil_char_boundary((shown_start + MAX_TEXT_LINE_LEN).min(line.len()));
+                Self {
+                    path: path.clone(),
+                    buffer: buffer.clone(),
+                    position: range.start,
+                    line_number: row + 1,
+                    line: line[shown_start..shown_end].to_string(),
+                    match_range: match_start - shown_start
+                        ..match_end.min(shown_end).max(match_start) - shown_start,
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     File(usize),
     Symbol(usize),
     Action(usize),
+    Text(usize),
 }
 
 /// What an entry shows. Unlike its index, it stays the same when results
@@ -400,6 +483,11 @@ enum EntryKey {
         start: (u32, u32),
     },
     Action(usize),
+    Text {
+        path: ProjectPath,
+        line_number: u32,
+        match_start: usize,
+    },
 }
 
 struct SearchEverywhereDelegate {
@@ -415,6 +503,7 @@ struct SearchEverywhereDelegate {
     actions: Vec<ActionEntry>,
     action_candidates: Arc<[StringMatchCandidate]>,
     action_matches: Vec<StringMatch>,
+    text_matches: Vec<TextMatch>,
     entries: Vec<Entry>,
     /// Group labels for the All tab, keyed by the index of each group's first entry.
     group_starts: Vec<(usize, &'static str)>,
@@ -460,6 +549,7 @@ impl SearchEverywhereDelegate {
             actions,
             action_candidates,
             action_matches: Vec::new(),
+            text_matches: Vec::new(),
             entries: Vec::new(),
             group_starts: Vec::new(),
             selected_index: 0,
@@ -703,6 +793,14 @@ impl SearchEverywhereDelegate {
                 }
             }
             Entry::Action(index) => EntryKey::Action(self.action_matches.get(index)?.candidate_id),
+            Entry::Text(index) => {
+                let text_match = self.text_matches.get(index)?;
+                EntryKey::Text {
+                    path: text_match.path.clone(),
+                    line_number: text_match.line_number,
+                    match_start: text_match.match_range.start,
+                }
+            }
         })
     }
 
@@ -755,6 +853,7 @@ impl SearchEverywhereDelegate {
                 entries.extend((0..self.symbol_matches.len()).map(Entry::Symbol));
             }
             Tab::Actions => entries.extend((0..self.action_matches.len()).map(Entry::Action)),
+            Tab::Text => entries.extend((0..self.text_matches.len()).map(Entry::Text)),
         }
         self.selected_index = previously_selected
             .and_then(|selected| {
@@ -786,6 +885,17 @@ impl SearchEverywhereDelegate {
                     .actions
                     .get(self.action_matches.get(*index)?.candidate_id)?;
                 Some(entry.action.name().into())
+            }
+            Entry::Text(index) => {
+                let text_match = self.text_matches.get(*index)?;
+                Some(
+                    format!(
+                        "{}:{}",
+                        text_match.path.path.display(path_style),
+                        text_match.line_number
+                    )
+                    .into(),
+                )
             }
         }
     }
@@ -872,6 +982,37 @@ impl SearchEverywhereDelegate {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn open_text_match(
+        &self,
+        buffer: Entity<Buffer>,
+        position: language::Anchor,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let pane = split.then(|| workspace.adjacent_pane(window, cx));
+            // Like JetBrains, navigating opens a regular tab, never a preview.
+            let editor = workspace
+                .open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
+            editor.update(cx, |editor, cx| {
+                let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+                let Some(anchor) = multibuffer_snapshot.anchor_in_buffer(position) else {
+                    return;
+                };
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()).unfold(),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([anchor..anchor]),
+                );
+            });
+        });
     }
 
     fn group_label(&self, ix: usize) -> Option<&'static str> {
@@ -990,6 +1131,47 @@ impl SearchEverywhereDelegate {
 }
 
 impl SearchEverywhereDelegate {
+    fn render_text_match(&self, text_match: &TextMatch, cx: &App) -> (Option<Icon>, AnyElement) {
+        let icon = FileIcons::get_icon(text_match.path.path.as_std_path(), cx)
+            .map(|icon| Icon::from_path(icon).color(Color::Muted));
+        let theme = cx.theme();
+        let settings = ThemeSettings::get_global(cx);
+        let text_style = TextStyle {
+            color: theme.colors().text,
+            font_family: settings.buffer_font.family.clone(),
+            font_features: settings.buffer_font.features.clone(),
+            font_fallbacks: settings.buffer_font.fallbacks.clone(),
+            // The UI font size keeps text rows the same height as file rows.
+            font_size: settings.ui_font_size(cx).into(),
+            font_weight: settings.buffer_font.weight,
+            line_height: relative(1.),
+            ..Default::default()
+        };
+        let match_style = HighlightStyle {
+            background_color: Some(theme.colors().search_match_background),
+            font_weight: Some(gpui::FontWeight::BOLD),
+            ..Default::default()
+        };
+        let file_name = text_match.path.path.file_name().unwrap_or_default();
+        let label = h_flex()
+            .min_w_0()
+            .gap_2()
+            .child(div().min_w_0().truncate().child(
+                StyledText::new(text_match.line.clone()).with_default_highlights(
+                    &text_style,
+                    [(text_match.match_range.clone(), match_style)],
+                ),
+            ))
+            .child(
+                Label::new(format!("{file_name}:{}", text_match.line_number))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .single_line(),
+            )
+            .into_any_element();
+        (icon, label)
+    }
+
     fn render_action(&self, string_match: &StringMatch, cx: &App) -> Option<AnyElement> {
         let entry = self.actions.get(string_match.candidate_id)?;
         Some(
@@ -1034,6 +1216,8 @@ impl PickerDelegate for SearchEverywhereDelegate {
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         if self.query.is_empty() && matches!(self.tab, Tab::Types | Tab::Symbols) {
             Some("Type to search symbols".into())
+        } else if self.query.is_empty() && self.tab == Tab::Text {
+            Some("Type to search text".into())
         } else {
             Some("No matches".into())
         }
@@ -1200,6 +1384,25 @@ impl PickerDelegate for SearchEverywhereDelegate {
             self.project
                 .update(cx, |project, cx| project.symbols(&query, cx))
         });
+        let text_search = (self.tab == Tab::Text && !query.is_empty())
+            .then(|| {
+                SearchQuery::text(
+                    &query,
+                    false,
+                    false,
+                    false,
+                    PathMatcher::default(),
+                    PathMatcher::default(),
+                    false,
+                    None,
+                )
+                .log_err()
+            })
+            .flatten()
+            .map(|search_query| {
+                self.project
+                    .update(cx, |project, cx| project.search(search_query, cx))
+            });
 
         cx.spawn_in(window, async move |picker, cx| {
             let files = files.await;
@@ -1216,11 +1419,54 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     delegate.files = files;
                     delegate.action_matches = action_matches;
                     delegate.set_symbol_matches(previous_symbol_matches);
+                    if text_search.is_none() {
+                        delegate.text_matches.clear();
+                    }
                     delegate.rebuild_entries(selected);
                     cx.notify();
                     true
                 })
                 .unwrap_or(false);
+            if let Some(search) = text_search.filter(|_| applied) {
+                // The search runs as long as its task is kept.
+                let _search_task = search.task_handle;
+                let mut text_matches = Vec::new();
+                while let Ok(result) = search.rx.recv().await {
+                    let SearchResult::Buffer { buffer, ranges } = result else {
+                        continue;
+                    };
+                    let Ok(matches) =
+                        cx.update(|_, cx| TextMatch::from_search_result(&buffer, &ranges, cx))
+                    else {
+                        return;
+                    };
+                    text_matches.extend(matches);
+                    if text_matches.len() >= MAX_TAB_RESULTS {
+                        break;
+                    }
+                }
+                text_matches.truncate(MAX_TAB_RESULTS);
+                text_matches.sort_by(|a, b| {
+                    (&a.path, a.line_number, a.match_range.start).cmp(&(
+                        &b.path,
+                        b.line_number,
+                        b.match_range.start,
+                    ))
+                });
+                picker
+                    .update(cx, |picker, cx| {
+                        let delegate = &mut picker.delegate;
+                        if search_id < delegate.latest_search_id {
+                            return;
+                        }
+                        let selected = delegate.moved_selection();
+                        delegate.text_matches = text_matches;
+                        delegate.rebuild_entries(selected);
+                        cx.notify();
+                    })
+                    .log_err();
+                return;
+            }
             let Some(symbols) = symbols.filter(|_| applied) else {
                 return;
             };
@@ -1293,6 +1539,18 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 window.dispatch_action(action, cx);
                 return;
             }
+            Some(Entry::Text(index)) => {
+                let Some(text_match) = self.text_matches.get(index) else {
+                    return;
+                };
+                self.open_text_match(
+                    text_match.buffer.clone(),
+                    text_match.position,
+                    secondary,
+                    window,
+                    cx,
+                );
+            }
             None => return,
         }
         cx.emit(DismissEvent);
@@ -1322,6 +1580,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
                     label,
                 )
             }
+            Entry::Text(index) => self.render_text_match(self.text_matches.get(*index)?, cx),
         };
         Some(
             ListItem::new(ix)
@@ -1426,7 +1685,9 @@ mod tests {
             json!({
                 "main.rs": "",
                 "shapes.rs": "",
-                "src": { "square.rs": "" },
+                "src": {
+                    "square.rs": "fn square_area(side: f64) -> f64 {\n    side * side // the area of a square\n}\n",
+                },
             }),
         )
         .await;
@@ -1515,6 +1776,15 @@ mod tests {
                         let string_match = delegate.action_matches.get(*index)?;
                         let entry = delegate.actions.get(string_match.candidate_id)?;
                         Some(format!("action {}", entry.name))
+                    }
+                    Entry::Text(index) => {
+                        let text_match = delegate.text_matches.get(*index)?;
+                        Some(format!(
+                            "text {}:{} {}",
+                            text_match.path.path.file_name()?,
+                            text_match.line_number,
+                            text_match.line
+                        ))
                     }
                 })
                 .collect()
@@ -1756,7 +2026,72 @@ mod tests {
             assert_eq!(picker.delegate.tab, Tab::Actions)
         });
         switch(cx);
+        picker.read_with(cx, |picker, _| assert_eq!(picker.delegate.tab, Tab::Text));
+        assert_eq!(
+            rows(&picker, cx),
+            Vec::<String>::new(),
+            "Text tab: no file has the query in it"
+        );
+        switch(cx);
         picker.read_with(cx, |picker, _| assert_eq!(picker.delegate.tab, Tab::All));
+    }
+
+    #[gpui::test]
+    async fn test_text_tab_lists_lines_with_the_query(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (picker, _modal, cx) = open_search(Vec::new(), cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            set_tab(picker, Tab::Text, window, cx);
+            picker.set_query("area", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&picker, cx),
+            vec![
+                "text square.rs:1 fn square_area(side: f64) -> f64 {",
+                "text square.rs:2 side * side // the area of a square",
+            ]
+        );
+        assert_eq!(
+            picker.read_with(cx, |picker, _| {
+                picker.delegate.text_matches[1].match_range.clone()
+            }),
+            19..23,
+            "the match is found in the line as shown, without its indentation"
+        );
+
+        let workspace = picker
+            .read_with(cx, |picker, _| picker.delegate.workspace.upgrade())
+            .expect("the workspace is open");
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.set_selected_index(1, window, cx);
+            picker.delegate.confirm(false, window, cx);
+        });
+        cx.run_until_parked();
+        let (file_name, position) = workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("the file opens in an editor");
+            let editor = editor.read(cx);
+            let buffer = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("one file is open");
+            let file_name = buffer
+                .read(cx)
+                .file()
+                .map(|file| file.file_name(cx).to_string());
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let head = editor.selections.newest_anchor().head();
+            (file_name, editor::ToPoint::to_point(&head, &snapshot))
+        });
+        assert_eq!(file_name.as_deref(), Some("square.rs"));
+        assert_eq!(
+            (position.row, position.column),
+            (1, 23),
+            "the cursor is at the match"
+        );
     }
 
     #[gpui::test]

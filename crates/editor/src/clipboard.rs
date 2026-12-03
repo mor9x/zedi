@@ -1,6 +1,33 @@
 use super::*;
 use util::rel_path::RelPath;
 
+/// What editors copied and cut, most recent first, for Paste from History.
+#[derive(Default)]
+pub struct ClipboardHistory(VecDeque<ClipboardItem>);
+
+impl Global for ClipboardHistory {}
+
+impl ClipboardHistory {
+    const MAX_ENTRIES: usize = 50;
+
+    pub fn entries(cx: &App) -> Vec<ClipboardItem> {
+        cx.try_global::<Self>()
+            .map(|history| history.0.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Puts `item` first, in place of an earlier entry with the same text.
+    pub fn push(item: ClipboardItem, cx: &mut App) {
+        let Some(text) = item.text().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let history = &mut cx.default_global::<Self>().0;
+        history.retain(|entry| entry.text().as_ref() != Some(&text));
+        history.push_front(item);
+        history.truncate(Self::MAX_ENTRIES);
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ClipboardSelection {
     /// The number of bytes in this selection.
@@ -420,6 +447,7 @@ impl Editor {
             return;
         }
         let item = self.cut_common(true, window, cx);
+        ClipboardHistory::push(item.clone(), cx);
         cx.write_to_clipboard(item);
     }
 
@@ -673,10 +701,10 @@ impl Editor {
             ));
         }
 
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            text,
-            clipboard_selections,
-        ));
+        drop(buffer);
+        let item = ClipboardItem::new_string_with_json_metadata(text, clipboard_selections);
+        ClipboardHistory::push(item.clone(), cx);
+        cx.write_to_clipboard(item);
     }
 }
 

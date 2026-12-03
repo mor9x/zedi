@@ -24,9 +24,9 @@ pub fn editor_preview(
     window: &mut Window,
     cx: &mut App,
 ) -> Arc<dyn PreviewBackend> {
-    Arc::new(EditorPreviewHandle(
-        cx.new(|cx| EditorPreview::new(project, false, window, cx)),
-    ))
+    Arc::new(EditorPreviewHandle(cx.new(|cx| {
+        EditorPreview::new(project, Style::Editor, window, cx)
+    })))
 }
 
 /// A preview drawn on the surface of the popover it's in, rather than in the
@@ -36,10 +36,32 @@ pub fn popover_editor_preview(
     window: &mut Window,
     cx: &mut App,
 ) -> Arc<dyn PreviewBackend> {
-    Arc::new(EditorPreviewHandle(
-        cx.new(|cx| EditorPreview::new(project, true, window, cx)),
-    ))
+    Arc::new(EditorPreviewHandle(cx.new(|cx| {
+        EditorPreview::new(project, Style::Popover, window, cx)
+    })))
 }
+
+/// A popover's preview of a definition: the definition starts near its top,
+/// below the lines documenting it, and it scrolls through the definition's body.
+pub fn popover_definition_preview(
+    project: Entity<Project>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<dyn PreviewBackend> {
+    Arc::new(EditorPreviewHandle(cx.new(|cx| {
+        EditorPreview::new(project, Style::Definition, window, cx)
+    })))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Editor,
+    Popover,
+    Definition,
+}
+
+/// How many lines a definition's preview shows above it.
+const DEFINITION_CONTEXT_ROWS: f64 = 3.;
 
 struct EditorPreviewHandle(Entity<EditorPreview>);
 
@@ -73,6 +95,7 @@ struct EditorPreview {
     /// When set show a text message instead of a preview
     message: Option<HighlightedText>,
     preview_editor: Entity<Editor>,
+    style: Style,
     /// The background of the match's row.
     match_row_color: fn(&App) -> gpui::Hsla,
     // An empty-EOF match should keep highlighting one row even after it gains text.
@@ -85,10 +108,11 @@ struct EditorPreview {
 impl EditorPreview {
     fn new(
         project: Entity<Project>,
-        on_popover: bool,
+        style: Style,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let on_popover = style != Style::Editor;
         let preview_editor = cx.new(|cx: &mut Context<Editor>| {
             let capability = language::Capability::ReadWrite; // Later narrowed per buffer
             let multi_buffer = cx.new(|_| MultiBuffer::without_headers(capability));
@@ -99,7 +123,9 @@ impl EditorPreview {
             // as one big <send to multibuffer> button.
             editor.set_read_only(true);
             editor.set_input_enabled(false);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor
+                .scroll_manager
+                .set_forbid_vertical_scroll(style != Style::Definition);
             editor.disable_scrollbars_and_minimap(window, cx);
             editor.disable_inline_diagnostics();
             editor.disable_diagnostics(cx);
@@ -140,6 +166,7 @@ impl EditorPreview {
         let mut this = Self {
             project,
             preview_editor,
+            style,
             match_row_color,
             _worktree: None,
             message: None,
@@ -385,6 +412,7 @@ impl EditorPreview {
     }
 
     fn center_focus_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let style = self.style;
         self.preview_editor.update(cx, |editor, cx| {
             let display_snapshot = editor.display_snapshot(cx);
             let buffer_snapshot = display_snapshot.buffer_snapshot();
@@ -402,11 +430,15 @@ impl EditorPreview {
             };
 
             let target_row = range.start.row().0 as f64;
-            let centered_y = editor
-                .visible_line_count()
-                .map_or(target_row, |visible_lines| {
-                    (target_row - (visible_lines - 1.) / 2.).max(0.)
-                });
+            let centered_y = if style == Style::Definition {
+                (target_row - DEFINITION_CONTEXT_ROWS).max(0.)
+            } else {
+                editor
+                    .visible_line_count()
+                    .map_or(target_row, |visible_lines| {
+                        (target_row - (visible_lines - 1.) / 2.).max(0.)
+                    })
+            };
 
             let start_column = range.start.column() as f64;
             let end_column = range.end.column() as f64;
@@ -417,7 +449,9 @@ impl EditorPreview {
 
             editor.scroll_manager.set_forbid_vertical_scroll(false);
             editor.set_scroll_position(gpui::Point::new(centered_x, centered_y), window, cx);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor
+                .scroll_manager
+                .set_forbid_vertical_scroll(style != Style::Definition);
         })
     }
 
@@ -512,8 +546,9 @@ mod tests {
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| Buffer::local("header\n", cx));
         let cx = cx.add_empty_window();
-        let preview =
-            cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, false, window, cx)));
+        let preview = cx.update(|window, cx| {
+            cx.new(|cx| EditorPreview::new(project, Style::Editor, window, cx))
+        });
         (preview, buffer, cx)
     }
 
@@ -568,7 +603,9 @@ mod tests {
     async fn test_preview_centers_match_once_drawn(cx: &mut TestAppContext) {
         let (preview, buffer, cx) = init_preview(cx).await;
         buffer.update(cx, |buffer, cx| {
-            let text = (0..100).map(|row| format!("line {row}\n")).collect::<String>();
+            let text = (0..100)
+                .map(|row| format!("line {row}\n"))
+                .collect::<String>();
             buffer.set_text(text, cx);
         });
         show_match(&preview, &buffer, Point::new(50, 0)..Point::new(50, 4), cx);

@@ -87,6 +87,7 @@ chrono.workspace = true
 clap.workspace = true
 cli.workspace = true
 client.workspace = true
+clipboard_history.workspace = true
 clock = { workspace = true, optional = true }
 codestral.workspace = true
 collab_ui.workspace = true
@@ -181,6 +182,7 @@ search_everywhere.workspace = true
 project_bookmarks.workspace = true
 prompt_store.workspace = true
 proto.workspace = true
+recent_locations.workspace = true
 recent_projects.workspace = true
 release_channel.workspace = true
 remote.workspace = true

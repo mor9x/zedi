@@ -325,6 +325,11 @@ pub fn deploy_context_menu(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
+                )
+                .action_disabled_when(
+                    !has_git_repo,
+                    "Show History for Selection",
+                    Box::new(git::ShowHistoryForSelection),
                 );
             match focus {
                 Some(focus) => builder.context(focus),

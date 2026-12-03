@@ -6034,6 +6034,95 @@ mod tests {
         }
     }
 
+    /// The default keymaps bind some of the JetBrains shortcuts of Zedi's
+    /// features to other actions, in editors too (revealing the file in the
+    /// project panel, previewing Markdown), so the JetBrains keymap has to bind
+    /// them where those are bound.
+    #[gpui::test]
+    fn test_jetbrains_shortcuts_of_zedi_features(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        let shortcuts: [(&str, &str, &str, &[&str]); 7] = [
+            (
+                "cmd-shift-e",
+                "ctrl-shift-e",
+                "recent_locations::Toggle",
+                &[
+                    "Workspace > Pane > Editor mode=full",
+                    "Workspace > Dock > ProjectPanel",
+                ],
+            ),
+            (
+                "cmd-shift-v",
+                "ctrl-shift-v",
+                "clipboard_history::PasteFromHistory",
+                &["Workspace > Pane > Editor mode=full extension=md"],
+            ),
+            (
+                "alt-space",
+                "ctrl-shift-i",
+                "lsp_locations::QuickDefinition",
+                &["Workspace > Pane > Editor mode=full"],
+            ),
+            (
+                "f3",
+                "f11",
+                "editor::ToggleBookmark",
+                &["Workspace > Pane > Editor mode=full"],
+            ),
+            (
+                "alt-f3",
+                "ctrl-f11",
+                "editor::ToggleBookmarkWithLabel",
+                &["Workspace > Pane > Editor mode=full"],
+            ),
+            (
+                "cmd-f3",
+                "shift-f11",
+                "editor::ViewBookmarks",
+                &["Workspace > Pane > Editor mode=full"],
+            ),
+            (
+                "ctrl ctrl",
+                "ctrl ctrl",
+                "task::Spawn",
+                &[
+                    "Workspace > Pane > Editor mode=full",
+                    "Workspace > Dock > ProjectPanel",
+                ],
+            ),
+        ];
+        for (macos_keystroke, linux_keystroke, action, context_stacks) in shortcuts {
+            for (default_keymap, jetbrains_keymap, keystroke) in [
+                (
+                    "keymaps/default-linux.json",
+                    "keymaps/linux/jetbrains.json",
+                    linux_keystroke,
+                ),
+                (
+                    "keymaps/default-macos.json",
+                    "keymaps/macos/jetbrains.json",
+                    macos_keystroke,
+                ),
+            ] {
+                for context_stack in context_stacks {
+                    let bindings = base_keymap_bindings_for(
+                        default_keymap,
+                        jetbrains_keymap,
+                        keystroke,
+                        context_stack,
+                        cx,
+                    );
+                    assert_eq!(
+                        bindings.first().map(String::as_str),
+                        Some(action),
+                        "{keystroke} in {context_stack}, from {jetbrains_keymap}"
+                    );
+                }
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
@@ -6342,6 +6431,7 @@ mod tests {
                 "channel_modal",
                 "cli",
                 "client",
+                "clipboard_history",
                 "collab",
                 "collab_panel",
                 "command_palette",
@@ -6374,6 +6464,7 @@ mod tests {
                 "welcome",
                 "line_ending_selector",
                 "lsp_command_selector",
+                "lsp_locations",
                 "lsp_tool",
                 "markdown",
                 "menu",
@@ -6390,10 +6481,12 @@ mod tests {
                 "project_search",
                 "project_symbols",
                 "projects",
+                "recent_locations",
                 "recent_projects",
                 "remote_debug",
                 "repl",
                 "search",
+                "search_everywhere",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",

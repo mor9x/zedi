@@ -721,9 +721,24 @@ pub enum LogSource {
     Branch(SharedString),
     Sha(Oid),
     Path(RepoPath),
+    /// The commits that changed lines `start..=end`, counted from 1, of a file.
+    Lines {
+        path: RepoPath,
+        start: u32,
+        end: u32,
+    },
 }
 
 impl LogSource {
+    /// The file whose history this is, when it's the history of a file or of
+    /// some of its lines.
+    pub fn path(&self) -> Option<&RepoPath> {
+        match self {
+            LogSource::Path(path) | LogSource::Lines { path, .. } => Some(path),
+            LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => None,
+        }
+    }
+
     fn get_args(&self) -> Vec<Cow<'_, str>> {
         let mut args = match self {
             LogSource::All => vec![
@@ -739,6 +754,11 @@ impl LogSource {
                 Cow::Borrowed("--follow"),
                 Cow::Borrowed("--"),
                 Cow::Borrowed(path.as_unix_str()),
+            ],
+            LogSource::Lines { path, start, end } => vec![
+                // `-L` adds each commit's changes to the lines unless told not to.
+                Cow::Borrowed("--no-patch"),
+                Cow::Owned(format!("-L{start},{end}:{}", path.as_unix_str())),
             ],
         };
         // Without a terminator git cannot tell a branch named `docs/rewrite` from a
@@ -5739,6 +5759,21 @@ mod tests {
             path_args.iter().filter(|arg| arg.as_ref() == "--").count(),
             1,
             "Path states the separator itself and must not gain a second one"
+        );
+
+        let lines_source = LogSource::Lines {
+            path: RepoPath::new("src/main.rs").unwrap(),
+            start: 3,
+            end: 7,
+        };
+        assert_eq!(
+            lines_source
+                .get_args()
+                .iter()
+                .map(|arg| arg.as_ref())
+                .collect::<Vec<_>>(),
+            ["--no-patch", "-L3,7:src/main.rs", "--"],
+            "Lines names its file in its range, so no path follows the separator"
         );
     }
 

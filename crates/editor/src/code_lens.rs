@@ -713,6 +713,95 @@ fn group_lenses_by_row(
         })
 }
 
+/// Runs a lens' action the way clicking the lens does, with the cursor moved to
+/// the lens' line.
+fn run_code_lens(
+    editor: &mut Editor,
+    position: Anchor,
+    action: CodeAction,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    editor.change_selections(SelectionEffects::default(), window, cx, |s| {
+        s.select_anchor_ranges([position..position]);
+    });
+    let Some(workspace) = editor.workspace() else {
+        return;
+    };
+    if try_handle_client_command(&action, editor, &workspace, window, cx) {
+        return;
+    }
+    let project = workspace.read(cx).project().clone();
+    if let Some(buffer) = editor
+        .buffer()
+        .read(cx)
+        .buffer(action.range.start.buffer_id)
+    {
+        project
+            .update(cx, |project, cx| {
+                project.apply_code_action(buffer, action, true, cx)
+            })
+            .detach_and_log_err(cx);
+    }
+}
+
+/// Whether a lens lists implementations, which rust-analyzer and the
+/// TypeScript server title "N implementations".
+fn lists_implementations(title: &str) -> bool {
+    title.contains("implementation") && !title.starts_with("0 ")
+}
+
+impl Editor {
+    /// The rows in `range` with a lens listing implementations, with the lens'
+    /// position and action. JetBrains' gutter marks them.
+    pub(super) fn implementation_lenses(
+        &self,
+        range: std::ops::Range<crate::DisplayRow>,
+        snapshot: &crate::EditorSnapshot,
+    ) -> Vec<(crate::DisplayRow, Anchor, CodeAction)> {
+        let Some(code_lens) = &self.code_lens else {
+            return Vec::new();
+        };
+        code_lens
+            .blocks
+            .values()
+            .flatten()
+            .filter_map(|block| {
+                let item = block.line.items.iter().find(|item| {
+                    item.title
+                        .as_ref()
+                        .is_some_and(|title| lists_implementations(title))
+                })?;
+                let position = block.line.position;
+                let row = crate::ToDisplayPoint::to_display_point(&position, snapshot).row();
+                range
+                    .contains(&row)
+                    .then(|| (row, position, item.action.clone()))
+            })
+            .collect()
+    }
+
+    pub(super) fn render_implementation_marker(
+        &self,
+        row: crate::DisplayRow,
+        position: Anchor,
+        action: CodeAction,
+        cx: &mut Context<Self>,
+    ) -> ui::IconButton {
+        ui::IconButton::new(
+            ("implementation-marker", row.0 as usize),
+            ui::IconName::ArrowDown,
+        )
+        .shape(ui::IconButtonShape::Square)
+        .icon_size(ui::IconSize::XSmall)
+        .icon_color(Color::Accent)
+        .tooltip(ui::Tooltip::text("Go to Implementations"))
+        .on_click(cx.listener(move |editor, _, window, cx| {
+            run_code_lens(editor, position, action.clone(), window, cx);
+        }))
+    }
+}
+
 fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> RenderBlock {
     Arc::new(move |cx| {
         let resolved_items = line
@@ -769,38 +858,13 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
                                 move |_event, window, cx| {
                                     if let Some(editor) = editor_handle.upgrade() {
                                         editor.update(cx, |editor, cx| {
-                                            editor.change_selections(
-                                                SelectionEffects::default(),
+                                            run_code_lens(
+                                                editor,
+                                                position,
+                                                action.clone(),
                                                 window,
                                                 cx,
-                                                |s| {
-                                                    s.select_anchor_ranges([position..position]);
-                                                },
                                             );
-
-                                            let action = action.clone();
-                                            if let Some(workspace) = editor.workspace() {
-                                                if try_handle_client_command(
-                                                    &action, editor, &workspace, window, cx,
-                                                ) {
-                                                    return;
-                                                }
-
-                                                let project = workspace.read(cx).project().clone();
-                                                if let Some(buffer) = editor
-                                                    .buffer()
-                                                    .read(cx)
-                                                    .buffer(action.range.start.buffer_id)
-                                                {
-                                                    project
-                                                        .update(cx, |project, cx| {
-                                                            project.apply_code_action(
-                                                                buffer, action, true, cx,
-                                                            )
-                                                        })
-                                                        .detach_and_log_err(cx);
-                                                }
-                                            }
                                         });
                                     }
                                 }
@@ -2197,6 +2261,77 @@ mod tests {
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 0, cx);
             assert_eq!(editor.code_lens.as_ref().unwrap().actions.len(), 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_rows_with_implementation_lenses(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| {
+            settings.code_lens = Some(CodeLens::On);
+        });
+
+        let mut cx = EditorLspTestContext::new_typescript(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: Some(false),
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        let lens = |row: u32, title: &str| lsp::CodeLens {
+            range: lsp::Range::new(lsp::Position::new(row, 0), lsp::Position::new(row, 1)),
+            command: Some(lsp::Command {
+                title: title.to_owned(),
+                command: "noop".to_owned(),
+                arguments: None,
+            }),
+            data: None,
+        };
+        let lenses = vec![
+            lens(0, "1 implementation"),
+            lens(1, "0 implementations"),
+            lens(2, "3 references"),
+        ];
+        let mut code_lens_request =
+            cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(move |_, _, _| {
+                let lenses = lenses.clone();
+                async move { Ok(Some(lenses)) }
+            });
+
+        cx.set_state(indoc! {r#"
+            ˇinterface Shape {}
+            interface Unused {}
+            function area() {}
+        "#});
+        assert!(
+            code_lens_request.next().await.is_some(),
+            "should have received the initial code lens request"
+        );
+        cx.run_until_parked();
+
+        cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let rows = editor
+                .implementation_lenses(
+                    DisplayRow(0)..DisplayRow(snapshot.max_point().row().0 + 1),
+                    &snapshot,
+                )
+                .into_iter()
+                .map(|(row, _, _)| row)
+                .collect::<Vec<_>>();
+            let first_line = crate::ToDisplayPoint::to_display_point(
+                &snapshot.buffer_snapshot().anchor_before(Point::new(0, 0)),
+                &snapshot,
+            )
+            .row();
+            assert_eq!(
+                rows,
+                [first_line],
+                "only the lens listing some implementations marks its line"
+            );
         });
     }
 

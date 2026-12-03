@@ -2764,6 +2764,38 @@ impl EditorElement {
         Some((display_row, buffer_row))
     }
 
+    /// Like JetBrains, marks what has implementations, from the lenses that
+    /// list them; a click lists them as clicking the lens does. Rows whose
+    /// button spot is `taken` are left alone.
+    fn layout_implementation_markers(
+        &self,
+        gutter: &Gutter,
+        taken: impl Fn(DisplayRow) -> bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        self.editor.update(cx, |editor, cx| {
+            editor
+                .implementation_lenses(gutter.range.clone(), gutter.snapshot)
+                .into_iter()
+                .filter(|(row, _, _)| !taken(*row))
+                .filter_map(|(row, position, action)| {
+                    gutter.layout_item(
+                        row,
+                        GutterSlot::Indicators,
+                        |cx, _| {
+                            editor
+                                .render_implementation_marker(row, position, action.clone(), cx)
+                                .into_any_element()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .collect_vec()
+        })
+    }
+
     fn layout_run_indicators(
         &self,
         gutter: &Gutter,
@@ -10061,6 +10093,19 @@ impl Element for EditorElement {
                         self.layout_bookmarks(&gutter, &bookmark_rows, window, cx)
                     } else {
                         Vec::new()
+                    };
+
+                    let test_indicators = if jetbrains_gutter {
+                        let mut indicators = test_indicators;
+                        indicators.extend(self.layout_implementation_markers(
+                            &gutter,
+                            |row| run_indicator_rows.contains(&row) || bookmark_rows.contains(&row),
+                            window,
+                            cx,
+                        ));
+                        indicators
+                    } else {
+                        test_indicators
                     };
 
                     let show_breakpoints = snapshot

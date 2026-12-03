@@ -11619,6 +11619,11 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
             }
+            // The protocol has no line ranges, so a remote project shows the
+            // file's whole history.
+            LogSource::Lines { path, .. } => {
+                proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
+            }
         }),
     }
 }

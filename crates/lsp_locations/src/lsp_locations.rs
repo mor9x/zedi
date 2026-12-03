@@ -13,7 +13,8 @@ use fuzzy::StringMatchCandidate;
 use gpui::{
     Anchor as Corner, AnyElement, App, AppContext, AsyncWindowContext, Context, DismissEvent,
     DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    Pixels, StyledText, Subscription, Task, TextStyle, WeakEntity, anchored, point, prelude::*, px,
+    Pixels, StyledText, Subscription, Task, TextStyle, WeakEntity, actions, anchored, point,
+    prelude::*, px,
 };
 use language::{Buffer, BufferEvent, HighlightId, LanguageAwareStyling};
 use picker::{ErasedEditor, Picker, PickerDelegate, PreviewLayout};
@@ -28,6 +29,15 @@ use workspace::item::{Item as _, ItemSettings};
 use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
+
+actions!(
+    lsp_locations,
+    [
+        /// Shows the definition of the symbol at the cursor in a popup, without
+        /// moving the cursor, like JetBrains' Quick Definition.
+        QuickDefinition,
+    ]
+);
 
 pub fn init(cx: &mut App) {
     cx.observe_new(register).detach();
@@ -110,6 +120,20 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
                     action.open_results_in,
                     LspPickerKind::TypeDefinition,
                     &handle,
+                    window,
+                    cx,
+                );
+            }
+        })
+        .detach();
+    editor
+        .register_action({
+            let handle = handle.clone();
+            move |_: &QuickDefinition, window, cx| {
+                LspLocationsPicker::open_for_editor(
+                    LspPickerKind::QuickDefinition,
+                    true,
+                    handle.clone(),
                     window,
                     cx,
                 );
@@ -307,13 +331,16 @@ pub enum LspPickerKind {
     Declaration,
     Implementation,
     TypeDefinition,
+    /// The definitions of the symbol, shown in the popup even when there is
+    /// just one, rather than jumped to.
+    QuickDefinition,
 }
 
 impl LspPickerKind {
     fn placeholder(self) -> &'static str {
         match self {
             LspPickerKind::References => "Filter references…",
-            LspPickerKind::Definition => "Filter definitions…",
+            LspPickerKind::Definition | LspPickerKind::QuickDefinition => "Filter definitions…",
             LspPickerKind::Declaration => "Filter declarations…",
             LspPickerKind::Implementation => "Filter implementations…",
             LspPickerKind::TypeDefinition => "Filter type definitions…",
@@ -328,6 +355,7 @@ impl LspPickerKind {
             LspPickerKind::Definition | LspPickerKind::Declaration => "Choose Declaration of",
             LspPickerKind::Implementation => "Choose Implementation of",
             LspPickerKind::TypeDefinition => "Choose Type Declaration of",
+            LspPickerKind::QuickDefinition => "Definition of",
         }
     }
 
@@ -335,6 +363,7 @@ impl LspPickerKind {
         match (self, count) {
             (LspPickerKind::References, 1) => "1 usage".to_string(),
             (LspPickerKind::References, _) => format!("{count} usages"),
+            (LspPickerKind::QuickDefinition, 1) => String::new(),
             (_, _) => format!("{count} found"),
         }
     }
@@ -344,7 +373,7 @@ impl LspPickerKind {
     fn empty_message(self) -> &'static str {
         match self {
             LspPickerKind::References => "No references found",
-            LspPickerKind::Definition => "No definitions found",
+            LspPickerKind::Definition | LspPickerKind::QuickDefinition => "No definitions found",
             LspPickerKind::Declaration => "No declarations found",
             LspPickerKind::Implementation => "No implementations found",
             LspPickerKind::TypeDefinition => "No type definitions found",
@@ -361,7 +390,7 @@ impl LspPickerKind {
     ) -> Option<Task<anyhow::Result<Vec<Location>>>> {
         match self {
             LspPickerKind::References => editor.find_all_references_locations(project, cx),
-            LspPickerKind::Definition => {
+            LspPickerKind::Definition | LspPickerKind::QuickDefinition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
             }
             LspPickerKind::Declaration => {
@@ -558,6 +587,7 @@ fn word_location(editor: &Entity<Editor>, position: editor::Anchor, cx: &App) ->
 const POPUP_WIDTH: f32 = 50.;
 const POPUP_HEIGHT: f32 = 40.;
 const POPUP_PREVIEW_FRACTION: f32 = 0.22;
+const QUICK_DEFINITION_PREVIEW_FRACTION: f32 = 0.35;
 
 impl Presentation {
     /// Builds the popup presentation for a query about the symbol at
@@ -613,7 +643,10 @@ impl Presentation {
             header: PopupHeader {
                 title: title.into(),
                 location,
-                chooser: kind != LspPickerKind::References,
+                chooser: !matches!(
+                    kind,
+                    LspPickerKind::References | LspPickerKind::QuickDefinition
+                ),
             },
         }
     }
@@ -802,7 +835,7 @@ impl LspLocationsPicker {
                 return;
             }
 
-            if matches.len() == 1 {
+            if matches.len() == 1 && kind != LspPickerKind::QuickDefinition {
                 if let Some(location_match) = matches.into_iter().next() {
                     let location = Location {
                         buffer: location_match.buffer,
@@ -877,10 +910,19 @@ impl LspLocationsPicker {
                     .max_height(rems(CHOOSER_MAX_HEIGHT))
             })
         } else {
-            let preview = if is_popup {
+            let quick_definition = kind == LspPickerKind::QuickDefinition;
+            let preview = if quick_definition {
+                picker_preview::popover_definition_preview(project, window, cx)
+            } else if is_popup {
                 picker_preview::popover_editor_preview(project, window, cx)
             } else {
                 picker_preview::editor_preview(project, window, cx)
+            };
+            // A quick definition is mostly its preview.
+            let preview_fraction = if quick_definition {
+                QUICK_DEFINITION_PREVIEW_FRACTION
+            } else {
+                POPUP_PREVIEW_FRACTION
             };
             cx.new(|cx| {
                 let picker = Picker::list_with_preview(delegate, preview, window, cx);
@@ -890,7 +932,7 @@ impl LspLocationsPicker {
                             PreviewLayout::Below,
                             rems(POPUP_WIDTH),
                             rems(POPUP_HEIGHT),
-                            POPUP_PREVIEW_FRACTION,
+                            preview_fraction,
                             window,
                             cx,
                         )
@@ -1267,7 +1309,7 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
 }
 
 /// The text of line `row`, without its newline.
-fn line_text(snapshot: &language::BufferSnapshot, row: u32) -> String {
+pub fn line_text(snapshot: &language::BufferSnapshot, row: u32) -> String {
     snapshot
         .text_for_range(Point::new(row, 0)..Point::new(row, snapshot.line_len(row)))
         .collect()
@@ -1311,7 +1353,7 @@ fn is_preamble_line(snapshot: &language::BufferSnapshot, row: u32) -> bool {
 
 /// The syntax highlights of line `row` with its indentation trimmed, relative
 /// to the trimmed text.
-fn line_syntax_highlights(
+pub fn line_syntax_highlights(
     snapshot: &language::BufferSnapshot,
     row: u32,
 ) -> Vec<(Range<usize>, HighlightId)> {
@@ -1433,7 +1475,9 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn persistence_name(&self) -> &'static str {
-        if self.popup_header.is_some() {
+        if self.kind == LspPickerKind::QuickDefinition {
+            "quick definition popup"
+        } else if self.popup_header.is_some() {
             "lsp locations popup"
         } else {
             Self::name()
@@ -1878,7 +1922,7 @@ fn chooser_label_range(line: &str) -> Range<usize> {
 /// Labels each path by its file name, adding parent directories only where
 /// several files share that name, the way JetBrains does: up to two parents in
 /// full (`my_evm/src/evm.rs`), deeper ones elided (`inspector/.../handler.rs`).
-fn disambiguated_file_labels(paths: &[&RelPath]) -> Vec<SharedString> {
+pub fn disambiguated_file_labels(paths: &[&RelPath]) -> Vec<SharedString> {
     let mut paths_by_name: HashMap<&str, Vec<&RelPath>> = HashMap::default();
     for path in paths {
         let same_name = paths_by_name
@@ -1923,6 +1967,25 @@ fn disambiguated_file_labels(paths: &[&RelPath]) -> Vec<SharedString> {
 /// ids against the current theme and overlaying the match with a highlighted
 /// background and bold weight.
 fn render_matched_line(location_match: &LocationMatch, ui_font: bool, cx: &App) -> StyledText {
+    render_code_line(
+        &location_match.display_text,
+        &location_match.syntax_highlights,
+        location_match.match_range.clone(),
+        ui_font,
+        cx,
+    )
+}
+
+/// Renders a line of code with its precomputed syntax highlights, resolved
+/// against the current theme, and `match_range` in a highlighted background
+/// and bold weight.
+pub fn render_code_line(
+    text: &str,
+    syntax_highlights: &[(Range<usize>, HighlightId)],
+    match_range: Range<usize>,
+    ui_font: bool,
+    cx: &App,
+) -> StyledText {
     let settings = ThemeSettings::get_global(cx);
     // The popup uses the UI font, like JetBrains, so rows read as a list
     // rather than as code.
@@ -1943,8 +2006,7 @@ fn render_matched_line(location_match: &LocationMatch, ui_font: bool, cx: &App) 
     };
 
     let syntax_theme = cx.theme().syntax();
-    let syntax_highlights = location_match
-        .syntax_highlights
+    let syntax_highlights = syntax_highlights
         .iter()
         .filter_map(|(range, id)| Some((range.clone(), syntax_theme.get(*id).copied()?)))
         .collect::<Vec<_>>();
@@ -1954,11 +2016,10 @@ fn render_matched_line(location_match: &LocationMatch, ui_font: bool, cx: &App) 
         font_weight: Some(gpui::FontWeight::BOLD),
         ..Default::default()
     };
-    let match_highlight = (location_match.match_range.clone(), match_style);
+    let match_highlight = (match_range, match_style);
 
     let highlights = gpui::combine_highlights(syntax_highlights, [match_highlight]);
-    StyledText::new(location_match.display_text.clone())
-        .with_default_highlights(&text_style, highlights)
+    StyledText::new(text.to_string()).with_default_highlights(&text_style, highlights)
 }
 
 #[cfg(test)]
@@ -2180,6 +2241,75 @@ mod tests {
             fn main() {
                 let abc = 123;
                 let xyz = «abcˇ»;
+            }
+        "#});
+    }
+
+    #[gpui::test]
+    async fn test_quick_definition_shows_a_single_definition_in_place(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.update(|_window, cx| cx.set_global(db::AppDatabase::test_new()));
+        let source = indoc! {r#"
+            fn main() {
+                let abc = 123;
+                let xyz = aˇbc;
+            }
+        "#};
+        cx.set_state(source);
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(async move |params, _| {
+                let uri = params.text_document_position_params.text_document.uri;
+                Ok(Some(lsp::GotoDefinitionResponse::Array(references(
+                    uri,
+                    &[(1, 8, 11)],
+                ))))
+            });
+
+        cx.dispatch_action(QuickDefinition);
+        cx.run_until_parked();
+        let popup = active_picker(&mut cx).expect("a single definition shows in the popup");
+        place_popup(&mut cx);
+        cx.update(|_window, cx| {
+            let delegate = &popup.read(cx).picker.read(cx).delegate;
+            assert_eq!(
+                delegate
+                    .all_matches
+                    .iter()
+                    .map(|location_match| location_match.display_text.as_str())
+                    .collect::<Vec<_>>(),
+                ["let abc = 123;"]
+            );
+            assert_eq!(
+                delegate
+                    .popup_header
+                    .as_ref()
+                    .map(|header| (header.title.as_ref(), header.chooser)),
+                Some(("Definition of abc", false)),
+                "listed above a preview, not as a chooser"
+            );
+        });
+        cx.assert_editor_state(source);
+
+        cx.update(|window, cx| {
+            popup.update(cx, |popup, cx| {
+                popup
+                    .picker
+                    .update(cx, |picker, cx| picker.delegate.confirm(false, window, cx))
+            })
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state(indoc! {r#"
+            fn main() {
+                let «abcˇ» = 123;
+                let xyz = abc;
             }
         "#});
     }

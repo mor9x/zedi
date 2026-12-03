@@ -1147,6 +1147,30 @@ pub fn init(cx: &mut App) {
                     })
                 },
             )
+            .when_some(
+                resolve_selection_history_target(workspace, cx),
+                |div, (repo_id, log_source)| {
+                    let git_store = workspace.project().read(cx).git_store().clone();
+                    let workspace = workspace.weak_handle();
+
+                    div.on_action(move |_: &git::ShowHistoryForSelection, window, cx| {
+                        let git_store = git_store.clone();
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                open_or_reuse_graph(
+                                    workspace,
+                                    repo_id,
+                                    git_store,
+                                    log_source.clone(),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    })
+                },
+            )
             .when(
                 workspace.project().read(cx).active_repository(cx).is_some(),
                 |div| {
@@ -1227,6 +1251,52 @@ pub fn resolve_file_history_target_from_project_path(
         LogSource::Path(repo_path)
     };
     Some((repo.read(cx).id, log_source))
+}
+
+/// The lines the active editor's newest selection spans, in their repository.
+/// Lines are counted as they are in the editor, which can differ from the
+/// committed file's where it has changes.
+fn resolve_selection_history_target(
+    workspace: &Workspace,
+    cx: &App,
+) -> Option<(RepositoryId, LogSource)> {
+    let editor = workspace.active_item_as::<Editor>(cx)?;
+    let editor = editor.read(cx);
+    let selection = editor.selections.newest_anchor();
+    let multi_buffer = editor.buffer().read(cx);
+    let (buffer, start) = multi_buffer.text_anchor_for_position(selection.start, cx)?;
+    let (end_buffer, end) = multi_buffer.text_anchor_for_position(selection.end, cx)?;
+    if end_buffer != buffer {
+        return None;
+    }
+    let snapshot = buffer.read(cx).snapshot();
+    let start_row = language::ToPoint::to_point(&start, &snapshot).row;
+    let end = language::ToPoint::to_point(&end, &snapshot);
+    // A selection ending at the start of a line leaves that line out.
+    let end_row = if end.column == 0 && end.row > start_row {
+        end.row - 1
+    } else {
+        end.row
+    };
+    let file = buffer.read(cx).file()?;
+    let project_path = ProjectPath {
+        worktree_id: file.worktree_id(cx),
+        path: file.path().clone(),
+    };
+    let (repo, repo_path) = workspace
+        .project()
+        .read(cx)
+        .git_store()
+        .read(cx)
+        .repository_and_path_for_project_path(&project_path, cx)?;
+    Some((
+        repo.read(cx).id,
+        LogSource::Lines {
+            path: repo_path,
+            start: start_row + 1,
+            end: end_row + 1,
+        },
+    ))
 }
 
 fn resolve_file_history_target(
@@ -1602,7 +1672,7 @@ impl GitGraph {
     }
 
     fn is_path_history(&self) -> bool {
-        matches!(self.log_source, LogSource::Path(_))
+        self.log_source.path().is_some()
     }
 
     fn is_column_visible(&self, col_idx: usize) -> bool {
@@ -1725,7 +1795,7 @@ impl GitGraph {
             state
         });
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
+        let column_widths = if log_source.path().is_some() {
             cx.new(|_cx| {
                 RedistributableColumnsState::new(
                     4,
@@ -1759,7 +1829,7 @@ impl GitGraph {
         };
         let column_visibility = TableRow::from_element(
             false,
-            if matches!(log_source, LogSource::Path(_)) {
+            if log_source.path().is_some() {
                 TABLE_COLUMN_COUNT
             } else {
                 GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
@@ -2769,10 +2839,7 @@ impl GitGraph {
         };
 
         let commit_view_options = CommitViewOptions {
-            reveal_file: match &self.log_source {
-                LogSource::Path(path) => Some(path.clone()),
-                _ => None,
-            },
+            reveal_file: self.log_source.path().cloned(),
             ..Default::default()
         };
 
@@ -3025,7 +3092,7 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_path_history = matches!(self.log_source, LogSource::Path(_));
+        let is_path_history = self.is_path_history();
         let columns: &[&str] = if is_path_history {
             &["Description", "Date", "Author", "Commit"]
         } else {
@@ -4953,18 +5020,21 @@ impl Item for GitGraph {
                 .map(|name| name.to_string_lossy().to_string())
         });
         let path_history_path = match &self.log_source {
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
-            _ => None,
+            LogSource::Lines { path, start, end } => {
+                Some(format!("{}:{start}-{end}", path.as_unix_str()))
+            }
+            source => source.path().map(|path| path.as_unix_str().to_string()),
+        };
+        let title = match &self.log_source {
+            LogSource::Lines { .. } => "Selection History",
+            LogSource::Path(_) => "Path History",
+            LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => "Git Graph",
         };
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             move |_, _| {
                 v_flex()
-                    .child(Label::new(if path_history_path.is_some() {
-                        "Path History"
-                    } else {
-                        "Git Graph"
-                    }))
+                    .child(Label::new(title))
                     .when_some(path_history_path.clone(), |this, path| {
                         this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
                     })
@@ -4977,12 +5047,16 @@ impl Item for GitGraph {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        if let LogSource::Path(path) = &self.log_source {
-            return path
+        if let Some(path) = self.log_source.path() {
+            let name = path
                 .as_ref()
                 .file_name()
-                .map(|name| SharedString::from(name.to_string()))
-                .unwrap_or_else(|| SharedString::from(path.as_unix_str().to_string()));
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| path.as_unix_str().to_string());
+            return match &self.log_source {
+                LogSource::Lines { start, end, .. } => format!("{name}:{start}-{end}").into(),
+                _ => name.into(),
+            };
         }
 
         self.get_repository(cx)
@@ -5272,7 +5346,8 @@ mod persistence {
             LogSource::All => LOG_SOURCE_ALL,
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
-            LogSource::Path(_) => LOG_SOURCE_PATH,
+            // Reopened, the history of some lines shows the whole file's.
+            LogSource::Path(_) | LogSource::Lines { .. } => LOG_SOURCE_PATH,
         }
     }
 
@@ -5281,7 +5356,9 @@ mod persistence {
             LogSource::All => None,
             LogSource::Branch(branch) => Some(branch.to_string()),
             LogSource::Sha(oid) => Some(oid.to_string()),
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
+            LogSource::Path(path) | LogSource::Lines { path, .. } => {
+                Some(path.as_unix_str().to_string())
+            }
         }
     }
 
@@ -5332,7 +5409,7 @@ mod persistence {
     /// The refs column uses bit 5 for backward compatibility with previously saved masks.
     pub fn hidden_column_bits(log_source: &LogSource) -> &'static [usize] {
         match log_source {
-            LogSource::Path(_) => &[0, 1, 2, 3],
+            LogSource::Path(_) | LogSource::Lines { .. } => &[0, 1, 2, 3],
             _ => &[5, 0, 1, 2, 3, 4],
         }
     }
@@ -7347,6 +7424,97 @@ mod tests {
             assert_eq!(
                 graphs[0].read(cx).log_source,
                 LogSource::Path(tracked_repo_path)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_show_history_for_selection_opens_the_lines_history(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new(util::path!("/project")),
+            json!({
+                ".git": {},
+                "file.txt": "one\ntwo\nthree\nfour\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(util::path!("/project/.git")),
+            &[("file.txt", "one\ntwo\nthree\nfour\n".to_owned())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("the project has a worktree")
+                .read(cx)
+                .id()
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    ProjectPath {
+                        worktree_id,
+                        path: util::rel_path::rel_path("file.txt").into(),
+                    },
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("the file opens")
+            .downcast::<Editor>()
+            .expect("the file opens in an editor");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections
+                        .select_ranges([language::Point::new(1, 1)..language::Point::new(3, 0)])
+                },
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(git::ShowHistoryForSelection), cx);
+        });
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
+            assert_eq!(
+                graphs.len(),
+                1,
+                "the selection's history opens in a git graph"
+            );
+            let graph = graphs[0].read(cx);
+            assert_eq!(
+                graph.log_source,
+                LogSource::Lines {
+                    path: RepoPath::new(&"file.txt").unwrap(),
+                    start: 2,
+                    end: 3,
+                },
+                "a selection ending at the start of a line leaves that line out"
+            );
+            assert_eq!(
+                workspace::item::Item::tab_content_text(graph, 0, cx),
+                "file.txt:2-3"
             );
         });
     }

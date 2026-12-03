@@ -758,6 +758,8 @@ fn main() {
         project_bookmarks::init(cx);
         project_symbols::init(cx);
         search_everywhere::init(cx);
+        recent_locations::init(cx);
+        clipboard_history::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);
         tasks_ui::init(cx);

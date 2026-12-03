@@ -30,6 +30,7 @@ members = [
     "crates/channel",
     "crates/cli",
     "crates/client",
+    "crates/clipboard_history",
     "crates/clock",
     "crates/cloud_api_client",
     "crates/cloud_api_types",
@@ -178,6 +179,7 @@ members = [
     "crates/prompt_store",
     "crates/proto",
     "crates/proxy_handshake",
+    "crates/recent_locations",
     "crates/recent_projects",
     "crates/refineable",
     "crates/refineable/derive_refineable",
@@ -314,6 +316,7 @@ call_hierarchy = { path = "crates/call_hierarchy" }
 channel = { path = "crates/channel" }
 cli = { path = "crates/cli", default-features = false }
 client = { path = "crates/client" }
+clipboard_history = { path = "crates/clipboard_history" }
 clock = { path = "crates/clock" }
 cloud_api_client = { path = "crates/cloud_api_client" }
 cloud_api_types = { path = "crates/cloud_api_types" }
@@ -458,6 +461,7 @@ project_bookmarks = { path = "crates/project_bookmarks" }
 prompt_store = { path = "crates/prompt_store" }
 proto = { path = "crates/proto" }
 proxy_handshake = { path = "crates/proxy_handshake" }
+recent_locations = { path = "crates/recent_locations" }
 recent_projects = { path = "crates/recent_projects" }
 refineable = { path = "crates/refineable" }
 release_channel = { path = "crates/release_channel" }

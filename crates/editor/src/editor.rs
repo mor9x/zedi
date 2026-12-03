@@ -77,7 +77,7 @@ mod rewrap;
 mod selection;
 
 pub(crate) use actions::*;
-pub use clipboard::ClipboardSelection;
+pub use clipboard::{ClipboardHistory, ClipboardSelection};
 pub use code_actions::CodeActionProvider;
 use collections::TypeIdHashMap;
 pub use completions::CompletionProvider;
@@ -1679,6 +1679,13 @@ pub(crate) struct NavigationData {
     cursor_position: Point,
     scroll_anchor: ScrollAnchor,
     scroll_top_row: u32,
+}
+
+/// Where the cursor was when an editor recorded a navigation entry, given the
+/// entry's data. `None` for entries recorded by other kinds of items.
+pub fn navigation_cursor_position(data: &(dyn Any + Send + Sync)) -> Option<Point> {
+    data.downcast_ref::<NavigationData>()
+        .map(|data| data.cursor_position)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
