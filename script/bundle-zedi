@@ -58,17 +58,20 @@ fi
 # macOS 26 and later take the icon from the asset catalog, which follows the
 # system's light, dark or tinted icon style. Older releases keep using the
 # Zedi.icns that cargo-bundle made from the PNGs, since actool's icns stops at
-# 256 px.
+# 256 px. Only Xcode 26's actool compiles an Icon Composer document; with an
+# older one the app has just the light icon.
 icon_build=$(mktemp -d)
-if ! xcrun actool crates/zed/resources/Zedi.icon --compile "$icon_build" --platform macosx \
+if xcrun actool crates/zed/resources/Zedi.icon --compile "$icon_build" --platform macosx \
     --minimum-deployment-target 12.0 --app-icon Zedi \
-    --output-partial-info-plist "$icon_build/partial.plist" > "$icon_build/actool.log"; then
+    --output-partial-info-plist "$icon_build/partial.plist" > "$icon_build/actool.log" 2>&1 \
+    && [[ -f "$icon_build/Assets.car" ]]; then
+    cp "$icon_build/Assets.car" "$app_path/Contents/Resources/Assets.car"
+    plutil -replace CFBundleIconName -string Zedi "$app_path/Contents/Info.plist"
+else
     cat "$icon_build/actool.log"
-    exit 1
+    echo "warning: actool couldn't compile Zedi.icon (it needs Xcode 26); using the light icon only" >&2
 fi
-cp "$icon_build/Assets.car" "$app_path/Contents/Resources/Assets.car"
 rm -rf "$icon_build"
-plutil -replace CFBundleIconName -string Zedi "$app_path/Contents/Info.plist"
 
 cp target/release/zedi "$app_path/Contents/MacOS/zedi"
 cp target/release/cli "$app_path/Contents/MacOS/cli"
