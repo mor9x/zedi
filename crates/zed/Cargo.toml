@@ -315,7 +315,7 @@ osx_info_plist_exts = ["resources/info/*"]
 osx_url_schemes = ["zed"]
 
 [package.metadata.bundle-stable]
-icon = ["resources/app-icon-dev@2x.png", "resources/app-icon-dev.png"]
+icon = ["resources/app-icon-zedi@2x.png", "resources/app-icon-zedi.png"]
 identifier = "dev.zedi.Zedi"
 name = "Zedi"
 category = "Developer Tool"

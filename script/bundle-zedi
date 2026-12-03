@@ -55,6 +55,21 @@ if [[ -f crates/zed/resources/Document.icns ]]; then
     cp crates/zed/resources/Document.icns "$app_path/Contents/Resources/Document.icns"
 fi
 
+# macOS 26 and later take the icon from the asset catalog, which follows the
+# system's light, dark or tinted icon style. Older releases keep using the
+# Zedi.icns that cargo-bundle made from the PNGs, since actool's icns stops at
+# 256 px.
+icon_build=$(mktemp -d)
+if ! xcrun actool crates/zed/resources/Zedi.icon --compile "$icon_build" --platform macosx \
+    --minimum-deployment-target 12.0 --app-icon Zedi \
+    --output-partial-info-plist "$icon_build/partial.plist" > "$icon_build/actool.log"; then
+    cat "$icon_build/actool.log"
+    exit 1
+fi
+cp "$icon_build/Assets.car" "$app_path/Contents/Resources/Assets.car"
+rm -rf "$icon_build"
+plutil -replace CFBundleIconName -string Zedi "$app_path/Contents/Info.plist"
+
 cp target/release/zedi "$app_path/Contents/MacOS/zedi"
 cp target/release/cli "$app_path/Contents/MacOS/cli"
 # Debug info stays in target/release; the app only needs the stripped binaries.
