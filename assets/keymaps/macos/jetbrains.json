@@ -99,6 +99,14 @@
     },
   },
   {
+    // Paste from History takes this shortcut in editors, but not from the
+    // agent's message editors.
+    "context": "AcpThread > Editor",
+    "bindings": {
+      "cmd-shift-v": "agent::PasteRaw",
+    },
+  },
+  {
     "context": "Editor && mode == auto_height",
     "bindings": {
       "shift-enter": "editor::Newline",

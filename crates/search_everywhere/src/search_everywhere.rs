@@ -1430,41 +1430,54 @@ impl PickerDelegate for SearchEverywhereDelegate {
             if let Some(search) = text_search.filter(|_| applied) {
                 // The search runs as long as its task is kept.
                 let _search_task = search.task_handle;
-                let mut text_matches = Vec::new();
-                while let Ok(result) = search.rx.recv().await {
-                    let SearchResult::Buffer { buffer, ranges } = result else {
+                // The previous query's lines stay listed until this query's
+                // first ones are found, then the list grows as more are.
+                let mut replaced = false;
+                loop {
+                    let (matches, done) = match search.rx.recv().await {
+                        Ok(SearchResult::Buffer { buffer, ranges }) => {
+                            let Ok(matches) = cx.update(|_, cx| {
+                                TextMatch::from_search_result(&buffer, &ranges, cx)
+                            }) else {
+                                return;
+                            };
+                            (matches, false)
+                        }
+                        Ok(_) => continue,
+                        Err(_) => (Vec::new(), true),
+                    };
+                    if matches.is_empty() && !done {
                         continue;
-                    };
-                    let Ok(matches) =
-                        cx.update(|_, cx| TextMatch::from_search_result(&buffer, &ranges, cx))
-                    else {
-                        return;
-                    };
-                    text_matches.extend(matches);
-                    if text_matches.len() >= MAX_TAB_RESULTS {
+                    }
+                    let keep_searching = picker
+                        .update(cx, |picker, cx| {
+                            let delegate = &mut picker.delegate;
+                            if search_id < delegate.latest_search_id {
+                                return false;
+                            }
+                            if !replaced {
+                                delegate.text_matches.clear();
+                            }
+                            delegate.text_matches.extend(matches);
+                            delegate.text_matches.truncate(MAX_TAB_RESULTS);
+                            delegate.text_matches.sort_by(|a, b| {
+                                (&a.path, a.line_number, a.match_range.start).cmp(&(
+                                    &b.path,
+                                    b.line_number,
+                                    b.match_range.start,
+                                ))
+                            });
+                            let selected = delegate.moved_selection();
+                            delegate.rebuild_entries(selected);
+                            cx.notify();
+                            delegate.text_matches.len() < MAX_TAB_RESULTS
+                        })
+                        .unwrap_or(false);
+                    replaced = true;
+                    if done || !keep_searching {
                         break;
                     }
                 }
-                text_matches.truncate(MAX_TAB_RESULTS);
-                text_matches.sort_by(|a, b| {
-                    (&a.path, a.line_number, a.match_range.start).cmp(&(
-                        &b.path,
-                        b.line_number,
-                        b.match_range.start,
-                    ))
-                });
-                picker
-                    .update(cx, |picker, cx| {
-                        let delegate = &mut picker.delegate;
-                        if search_id < delegate.latest_search_id {
-                            return;
-                        }
-                        let selected = delegate.moved_selection();
-                        delegate.text_matches = text_matches;
-                        delegate.rebuild_entries(selected);
-                        cx.notify();
-                    })
-                    .log_err();
                 return;
             }
             let Some(symbols) = symbols.filter(|_| applied) else {

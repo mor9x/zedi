@@ -10099,7 +10099,10 @@ impl Element for EditorElement {
                         let mut indicators = test_indicators;
                         indicators.extend(self.layout_implementation_markers(
                             &gutter,
-                            |row| run_indicator_rows.contains(&row) || bookmark_rows.contains(&row),
+                            |row| {
+                                (gutter_settings.runnables && run_indicator_rows.contains(&row))
+                                    || (show_bookmarks && bookmark_rows.contains(&row))
+                            },
                             window,
                             cx,
                         ));

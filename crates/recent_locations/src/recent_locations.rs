@@ -261,6 +261,11 @@ fn toggle(workspace: &mut Workspace, _: &Toggle, window: &mut Window, cx: &mut C
         let changed = changed.await;
         let handle = workspace.clone();
         workspace.update_in(cx, |workspace, window, cx| {
+            // Pressed again before the files loaded, the list opens once
+            // rather than closing as soon as it opens.
+            if workspace.active_modal::<RecentLocations>(cx).is_some() {
+                return;
+            }
             workspace.toggle_modal(window, cx, |window, cx| {
                 RecentLocations::new(handle, project, visited, changed, window, cx)
             });

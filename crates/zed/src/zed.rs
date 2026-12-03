@@ -6042,7 +6042,7 @@ mod tests {
     fn test_jetbrains_shortcuts_of_zedi_features(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
-        let shortcuts: [(&str, &str, &str, &[&str]); 7] = [
+        let shortcuts: [(&str, &str, &str, &[&str]); 8] = [
             (
                 "cmd-shift-e",
                 "ctrl-shift-e",
@@ -6057,6 +6057,12 @@ mod tests {
                 "ctrl-shift-v",
                 "clipboard_history::PasteFromHistory",
                 &["Workspace > Pane > Editor mode=full extension=md"],
+            ),
+            (
+                "cmd-shift-v",
+                "ctrl-shift-v",
+                "agent::PasteRaw",
+                &["Workspace > Dock > AgentPanel > AcpThread > Editor mode=full"],
             ),
             (
                 "alt-space",

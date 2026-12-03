@@ -65,8 +65,9 @@ use ui::{
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
-    ItemNavHistory, ModalView, Workspace,
+    ItemNavHistory, ModalView, Toast, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
+    notifications::NotificationId,
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
@@ -1147,30 +1148,33 @@ pub fn init(cx: &mut App) {
                     })
                 },
             )
-            .when_some(
-                resolve_selection_history_target(workspace, cx),
-                |div, (repo_id, log_source)| {
-                    let git_store = workspace.project().read(cx).git_store().clone();
-                    let workspace = workspace.weak_handle();
-
-                    div.on_action(move |_: &git::ShowHistoryForSelection, window, cx| {
-                        let git_store = git_store.clone();
-                        workspace
-                            .update(cx, |workspace, cx| {
-                                open_or_reuse_graph(
-                                    workspace,
-                                    repo_id,
-                                    git_store,
-                                    log_source.clone(),
-                                    None,
-                                    window,
+            .when(workspace.active_item_as::<Editor>(cx).is_some(), |div| {
+                let workspace = workspace.weak_handle();
+                // The lines are worked out when asked for, as the selection
+                // changes without the workspace redrawing.
+                div.on_action(move |_: &git::ShowHistoryForSelection, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            let Some((repo_id, log_source)) =
+                                resolve_selection_history_target(workspace, cx)
+                            else {
+                                workspace.show_toast(
+                                    Toast::new(
+                                        NotificationId::unique::<git::ShowHistoryForSelection>(),
+                                        "The selected lines have no committed history",
+                                    ),
                                     cx,
                                 );
-                            })
-                            .ok();
-                    })
-                },
-            )
+                                return;
+                            };
+                            let git_store = workspace.project().read(cx).git_store().clone();
+                            open_or_reuse_graph(
+                                workspace, repo_id, git_store, log_source, None, window, cx,
+                            );
+                        })
+                        .ok();
+                })
+            })
             .when(
                 workspace.project().read(cx).active_repository(cx).is_some(),
                 |div| {
@@ -1253,9 +1257,9 @@ pub fn resolve_file_history_target_from_project_path(
     Some((repo.read(cx).id, log_source))
 }
 
-/// The lines the active editor's newest selection spans, in their repository.
-/// Lines are counted as they are in the editor, which can differ from the
-/// committed file's where it has changes.
+/// The lines of the committed file that the active editor's newest selection
+/// spans, in their repository. A remote repository can't list the history of
+/// some lines, so it lists the whole file's.
 fn resolve_selection_history_target(
     workspace: &Workspace,
     cx: &App,
@@ -1269,34 +1273,78 @@ fn resolve_selection_history_target(
     if end_buffer != buffer {
         return None;
     }
-    let snapshot = buffer.read(cx).snapshot();
-    let start_row = language::ToPoint::to_point(&start, &snapshot).row;
-    let end = language::ToPoint::to_point(&end, &snapshot);
-    // A selection ending at the start of a line leaves that line out.
-    let end_row = if end.column == 0 && end.row > start_row {
-        end.row - 1
-    } else {
-        end.row
-    };
     let file = buffer.read(cx).file()?;
     let project_path = ProjectPath {
         worktree_id: file.worktree_id(cx),
         path: file.path().clone(),
     };
-    let (repo, repo_path) = workspace
-        .project()
-        .read(cx)
-        .git_store()
-        .read(cx)
-        .repository_and_path_for_project_path(&project_path, cx)?;
+    let git_store = workspace.project().read(cx).git_store().read(cx);
+    let (repo, repo_path) = git_store.repository_and_path_for_project_path(&project_path, cx)?;
+    let repo_id = repo.read(cx).id;
+    if !git_store.is_local() {
+        return Some((repo_id, LogSource::Path(repo_path)));
+    }
+
+    let snapshot = buffer.read(cx).text_snapshot();
+    let start = language::ToPoint::to_point(&start, &snapshot);
+    let end = language::ToPoint::to_point(&end, &snapshot);
+    // A selection ending at the start of a line leaves that line out.
+    let end_row = if end.column == 0 && end.row > start.row {
+        end.row - 1
+    } else {
+        end.row
+    };
+    let start = language::Point::new(start.row, 0);
+    let end = language::Point::new(end_row, snapshot.line_len(end_row));
+    // `git log -L` counts the committed file's lines, which the uncommitted
+    // changes above the selection have moved.
+    let (start_row, end_row, line_count) =
+        match git_store.get_uncommitted_diff(snapshot.remote_id(), cx) {
+            Some(diff) => {
+                let diff = diff.read(cx).snapshot(cx);
+                if !diff.base_text_exists() {
+                    return None;
+                }
+                let start = diff.buffer_point_to_base_text_range(start, &snapshot).start;
+                let end_range = diff.buffer_point_to_base_text_range(end, &snapshot);
+                // A changed line's committed lines end at the start of the line
+                // after them.
+                let end_row = if end_range.start != end_range.end
+                    && end_range.end.column == 0
+                    && end_range.end.row > start.row
+                {
+                    end_range.end.row - 1
+                } else {
+                    end_range.end.row
+                };
+                (start.row, end_row, line_count(diff.base_text()))
+            }
+            None => (start.row, end.row, line_count(&snapshot)),
+        };
+    if line_count == 0 {
+        return None;
+    }
+    let start = (start_row + 1).min(line_count);
+    let end = (end_row + 1).clamp(start, line_count);
     Some((
-        repo.read(cx).id,
+        repo_id,
         LogSource::Lines {
             path: repo_path,
-            start: start_row + 1,
-            end: end_row + 1,
+            start,
+            end,
         },
     ))
+}
+
+/// How many lines git counts in `text`, where a final newline ends the last
+/// line rather than starting another.
+fn line_count(text: &language::TextBufferSnapshot) -> u32 {
+    let max_point = text.max_point();
+    if max_point.column == 0 {
+        max_point.row
+    } else {
+        max_point.row + 1
+    }
 }
 
 fn resolve_file_history_target(
@@ -7517,6 +7565,120 @@ mod tests {
                 "file.txt:2-3"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_selection_history_counts_the_committed_lines(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new(util::path!("/project")),
+            json!({
+                ".git": {},
+                "file.txt": "added\none\ntwo\nthree\nfour\n",
+                "new.txt": "not committed\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(util::path!("/project/.git")),
+            &[("file.txt", "one\ntwo\nthree\nfour\n".to_owned())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("the project has a worktree")
+                .read(cx)
+                .id()
+        });
+        let open = |path: &'static str, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    ProjectPath {
+                        worktree_id,
+                        path: util::rel_path::rel_path(path).into(),
+                    },
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+        };
+
+        let editor = open("file.txt", cx)
+            .await
+            .expect("the file opens")
+            .downcast::<Editor>()
+            .expect("the file opens in an editor");
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections
+                        .select_ranges([language::Point::new(2, 0)..language::Point::new(3, 2)])
+                },
+            );
+        });
+        let target = workspace.read_with(cx, |workspace, cx| {
+            resolve_selection_history_target(workspace, cx).map(|(_, log_source)| log_source)
+        });
+        assert_eq!(
+            target,
+            Some(LogSource::Lines {
+                path: RepoPath::new(&"file.txt").unwrap(),
+                start: 2,
+                end: 3,
+            }),
+            "the editor's lines 3-4 are the committed file's lines 2-3"
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections
+                        .select_ranges([language::Point::new(0, 0)..language::Point::new(0, 0)])
+                },
+            );
+        });
+        let target = workspace.read_with(cx, |workspace, cx| {
+            resolve_selection_history_target(workspace, cx).map(|(_, log_source)| log_source)
+        });
+        assert_eq!(
+            target,
+            Some(LogSource::Lines {
+                path: RepoPath::new(&"file.txt").unwrap(),
+                start: 1,
+                end: 1,
+            }),
+            "an added line goes by the committed line it was added above"
+        );
+
+        open("new.txt", cx).await.expect("the file opens");
+        cx.run_until_parked();
+        let target = workspace.read_with(cx, |workspace, cx| {
+            resolve_selection_history_target(workspace, cx)
+        });
+        assert!(
+            target.is_none(),
+            "a file that isn't committed has no history"
+        );
     }
 
     #[gpui::test]
