@@ -5907,11 +5907,14 @@ mod tests {
                 .split(" > ")
                 .map(|context| gpui::KeyContext::parse(context).unwrap())
                 .collect::<Vec<_>>();
+            let keystrokes = keystroke
+                .split_whitespace()
+                .map(|stroke| {
+                    gpui::Keystroke::parse_with_os(stroke, cx.platform_info().os).unwrap()
+                })
+                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
-                .bindings_for_input(
-                    &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
-                )
+                .bindings_for_input(&keystrokes, &contexts)
                 .0
                 .iter()
                 .map(|binding| binding.action().name().to_string())
@@ -6005,6 +6008,29 @@ mod tests {
                     "{jetbrains_keymap} in {context_stack}"
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_jetbrains_double_shift_opens_search_everywhere(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, jetbrains_keymap) in [
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
+        ] {
+            let bindings = base_keymap_bindings_for(
+                default_keymap,
+                jetbrains_keymap,
+                "shift shift",
+                "Workspace > Pane > Editor",
+                cx,
+            );
+            assert_eq!(
+                bindings,
+                ["search_everywhere::Toggle"],
+                "{jetbrains_keymap} should bind double Shift to Search Everywhere"
+            );
         }
     }
 

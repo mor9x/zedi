@@ -201,7 +201,7 @@ pub struct EditorSettingsContent {
     /// result always opens directly. Individual actions can override this with
     /// their `open_results_in` argument.
     ///
-    /// Default: multi_buffer
+    /// Default: popup
     pub lsp_results_location: Option<OpenResultsIn>,
 
     /// How to scroll the target into view when navigating to a definition or reference
@@ -235,7 +235,7 @@ pub struct EditorSettingsContent {
 
     /// Whether and how to display code lenses from language servers.
     ///
-    /// Default: "off"
+    /// Default: "on"
     pub code_lens: Option<CodeLens>,
 
     /// How to render LSP `textDocument/documentColor` colors in the editor.
@@ -559,7 +559,7 @@ pub struct GutterContent {
     /// diff indicators sit next to the code, away from them. Applies to
     /// editors of a single file that show line numbers and breakpoints.
     ///
-    /// Default: false
+    /// Default: true
     pub jetbrains_layout: Option<bool>,
 }
 

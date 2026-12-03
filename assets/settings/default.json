@@ -24,7 +24,7 @@
   // 7. "Emacs"
   // 8. "Cursor"
   // 9. "None"
-  "base_keymap": "Zed",
+  "base_keymap": "JetBrains",
   // The name of a font to use for rendering text in the editor
   // ".ZedMono" currently aliases to Lilex
   // but this may change in the future.
@@ -451,7 +451,7 @@
   //      "code_lens": "on",
   // 3. Display code lenses in the code action menu.
   //      "code_lens": "menu",
-  "code_lens": "off",
+  "code_lens": "on",
   // What to do when go to definition yields no results.
   //
   // 1. Do nothing: `none`
@@ -471,12 +471,12 @@
   // result always opens directly. Individual actions can override this with
   // their `open_results_in` argument.
   //
-  // 1. Open the results in a multibuffer: `multi_buffer` (default)
+  // 1. Open the results in a multibuffer: `multi_buffer`
   // 2. Open the results in a filterable picker: `picker`
-  // 3. Open the results in a compact list at the cursor, one row per result: `popup`
+  // 3. Open the results in a compact list at the cursor, one row per result: `popup` (default)
   // 4. Open the results in the pane to the right, reusing it for later searches;
   //    `enter` opens a result in the original pane, `escape` closes the results: `adjacent_pane`
-  "lsp_results_location": "multi_buffer",
+  "lsp_results_location": "popup",
   // Which level to use to filter out diagnostics displayed in the editor.
   //
   // Affects the editor rendering only, and does not interrupt
@@ -774,7 +774,7 @@
     // Whether to lay the gutter out like JetBrains IDEs: breakpoints sit on the
     // line numbers and clicking a line number toggles one, and the git diff
     // indicators sit next to the code, away from them.
-    "jetbrains_layout": false,
+    "jetbrains_layout": true,
   },
   "indent_guides": {
     // Whether to show indent guides in the editor.
@@ -1934,7 +1934,7 @@
     // Whether clicking a change in the gutter shows its original text in a popup,
     // with buttons to move between changes, roll it back or copy it, instead of
     // expanding the removed lines inline.
-    "hunk_popup": false,
+    "hunk_popup": true,
     // Directory where git worktrees are created, relative to the repository
     // working directory.
     //

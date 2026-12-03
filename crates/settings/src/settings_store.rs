@@ -1893,6 +1893,31 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false }
         );
+        let defaults = store.raw_default_settings();
+        assert_eq!(
+            defaults.base_keymap,
+            Some(settings_content::BaseKeymapContent::JetBrains)
+        );
+        assert_eq!(
+            defaults.editor.code_lens,
+            Some(settings_content::CodeLens::On)
+        );
+        assert_eq!(
+            defaults.editor.lsp_results_location,
+            Some(settings_content::OpenResultsIn::Popup)
+        );
+        assert_eq!(
+            defaults
+                .editor
+                .gutter
+                .as_ref()
+                .and_then(|gutter| gutter.jetbrains_layout),
+            Some(true)
+        );
+        assert_eq!(
+            defaults.git.as_ref().and_then(|git| git.hunk_popup),
+            Some(true)
+        );
         assert_eq!(
             store.get::<ItemSettings>(None).close_position,
             ClosePosition::Right

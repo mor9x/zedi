@@ -687,7 +687,7 @@ pub struct GitSettings {
     /// popup, with buttons to move between changes, roll it back or copy it,
     /// instead of expanding the removed lines inline.
     ///
-    /// Default: false
+    /// Default: true
     pub hunk_popup: Option<bool>,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory.

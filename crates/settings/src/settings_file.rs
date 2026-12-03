@@ -162,6 +162,22 @@ pub fn test_settings() -> &'static str {
             }),
             &mut value,
         );
+        // Keep upstream defaults in unit tests so existing Zed tests don't have
+        // to be rewritten; Zedi's runtime defaults live in assets/settings/default.json.
+        util::merge_non_null_json_value_into(
+            serde_json::json!({
+                "base_keymap": "Zed",
+                "code_lens": "off",
+                "lsp_results_location": "multi_buffer",
+                "gutter": {
+                    "jetbrains_layout": false,
+                },
+                "git": {
+                    "hunk_popup": false,
+                },
+            }),
+            &mut value,
+        );
         value.as_object_mut().unwrap().remove("languages");
         serde_json::to_string(&value).unwrap()
     });
