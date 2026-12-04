@@ -1,0 +1,150 @@
+# Syncs main with zed-industries/zed every day and publishes a Zedi.app build
+# to GitHub Releases every week. Run it by hand from the Actions tab to sync
+# and release right away.
+#
+# Needs a repository secret named ZEDI_SYNC_TOKEN: a fine-grained personal
+# access token for this repository with "Contents" and "Workflows" set to
+# "Read and write". The workflow's own GITHUB_TOKEN can't do the sync, because
+# GitHub refuses it whenever upstream changes a file under .github/workflows.
+name: Zedi sync and release
+
+on:
+  schedule:
+    # Every day at 19:00 UTC (03:00 in Beijing): sync only.
+    - cron: "0 19 * * *"
+    # Mondays at 20:00 UTC (Tuesdays 04:00 in Beijing): sync, then release if
+    # main changed since the last release.
+    - cron: "0 20 * * 1"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Build and publish a release after syncing
+        type: boolean
+        default: true
+      force:
+        description: Release even if main hasn't changed since the last release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zedi-sync-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mor9x/zedi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.decide.outputs.sha }}
+      release: ${{ steps.decide.outputs.release }}
+    steps:
+      - name: Merge upstream main into main
+        env:
+          GH_TOKEN: ${{ secrets.ZEDI_SYNC_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Add the ZEDI_SYNC_TOKEN repository secret described at the top of this workflow."
+            exit 1
+          fi
+          # Same as the "Sync fork" button: fast-forwards, or creates a merge
+          # commit when main has Zedi's own commits.
+          if ! result=$(gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq '"\(.merge_type): \(.message)"' 2>&1); then
+            echo "::error::Couldn't sync with upstream. HTTP 409 means upstream conflicts with Zedi's changes: merge zed/main locally, resolve the conflicts and push."
+            echo "$result"
+            exit 1
+          fi
+          echo "$result"
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RELEASE: ${{ inputs.release }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          release=true
+          if [[ "$EVENT" == "schedule" && "$SCHEDULE" != "0 20 * * 1" ]]; then
+            release=false
+          elif [[ "$EVENT" == "workflow_dispatch" && "$RELEASE" != "true" ]]; then
+            release=false
+          elif [[ "$FORCE" != "true" ]]; then
+            released=""
+            if latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .target_commitish 2>/dev/null); then
+              released=$latest
+            fi
+            if [[ "$released" == "$sha" ]]; then
+              echo "main ($sha) has already been released."
+              release=false
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.release == 'true'
+    # Bundling needs the macOS 26 SDK, which comes with Xcode 26.
+    runs-on: macos-26
+    # The longest a GitHub-hosted job may run.
+    timeout-minutes: 360
+    env:
+      # bundle-zedi strips the binaries and ships no dSYM, so debug info would
+      # only make the build slower and use more memory and disk.
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - name: Install the toolchain
+        run: |
+          xcodebuild -version
+          # Xcode 26 ships the Metal compiler as a separate download.
+          if ! xcrun -sdk macosx metal --version > /dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          command -v cmake > /dev/null || brew install cmake
+          rustup toolchain install
+          df -h /
+
+      - name: Build Zedi.app
+        run: script/bundle-zedi --no-install
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          version=$(awk -F'"' '/^version = /{print $2; exit}' crates/zed/Cargo.toml)
+          day=$(date -u +%Y%m%d)
+          tag="v${version}-zedi.${day}.${SHA:0:7}"
+          archive="Zedi-${version}-${day}-macos-aarch64.zip"
+          ditto -c -k --keepParent target/release/bundle/osx/Zedi.app "$archive"
+
+          previous=""
+          if latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null); then
+            previous=$latest
+          fi
+          {
+            echo "Zedi built from $GITHUB_REPOSITORY@${SHA:0:7} (Zed $version), for Apple silicon Macs."
+            echo
+            echo "To install, unzip it and move Zedi.app to /Applications. The app isn't notarized, so clear the quarantine flag once before opening it:"
+            echo
+            echo '```'
+            echo 'xattr -dr com.apple.quarantine /Applications/Zedi.app'
+            echo '```'
+            if [[ -n "$previous" ]]; then
+              echo
+              echo "Changes since $previous: https://github.com/$GITHUB_REPOSITORY/compare/$previous...$tag"
+            fi
+          } > notes.md
+
+          gh release create "$tag" "$archive" --target "$SHA" --title "Zedi $version ($(date -u +%F))" --notes-file notes.md --latest
