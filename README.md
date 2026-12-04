@@ -1,5 +1,3 @@
-
-
 <p align="center">
   <img src="crates/zed/resources/app-icon-zedi.png" width="136" alt="Zedi">
 </p>
@@ -18,19 +16,19 @@
 
 ## Stock Zed vs. Zedi
 
-| JetBrains Workflow | Stock Zed | Zedi (default) |
-| --- | --- | --- |
-| **Search Everywhere** (double <kbd>Shift</kbd>) | Command palette / separate finders | Unified 6-tab popup (`All`, `Types`, `Files`, `Symbols`, `Actions`, `Text`) |
-| **Show Usages** (<kbd>Alt</kbd>+<kbd>F7</kbd> / <kbd>Cmd</kbd>-click) | Full-tab multibuffer | Inline popup at cursor with live preview below |
-| **Choose Implementation** (<kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd>) | Multibuffer or full picker | Compact one-click declaration chooser (also via gutter arrow) |
-| **Quick Definition** (<kbd>Alt</kbd>+<kbd>Space</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>) | Jumps away to the definition | Peeks at the definition in a popup without moving your cursor |
-| **Find Tool Window** (optional) | New multibuffer tab every time | Reusable right-hand pane (`adjacent_pane`) |
-| **Recent Locations** (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | Recent files only | Recently visited or edited code spots with live preview |
-| **Paste from History** (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>) | System clipboard only | Searchable last 50 copies & cuts with preview |
-| **Git Hunk Popover & Selection History** | Inline diff expansion; file history only | Floating hunk popover with rollback/copy + `Show History for Selection` |
-| **JetBrains Gutter** | Separate breakpoint column; no impl arrows | Breakpoints on line numbers + tinted lines, git bar next to code, impl arrows |
-| **Run Anything & Bookmarks** | Different bindings | Double <kbd>Ctrl</kbd> for tasks; <kbd>F3</kbd> / <kbd>Alt</kbd>+<kbd>F3</kbd> / <kbd>Cmd</kbd>+<kbd>F3</kbd> (<kbd>F11</kbd> on Linux/Win) |
-| **Side-by-Side Install** | — | Isolated `Zedi.app`, `~/.config/zedi`, `zedi` CLI, and `zedi://` links |
+| JetBrains Workflow                                                                                                    | Stock Zed                                  | Zedi (default)                                                                                                                              |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Search Everywhere** (double <kbd>Shift</kbd>)                                                                       | Command palette / separate finders         | Unified 6-tab popup (`All`, `Types`, `Files`, `Symbols`, `Actions`, `Text`)                                                                 |
+| **Show Usages** (<kbd>Alt</kbd>+<kbd>F7</kbd> / <kbd>Cmd</kbd>-click)                                                 | Full-tab multibuffer                       | Inline popup at cursor with live preview below                                                                                              |
+| **Choose Implementation** (<kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd>)  | Multibuffer or full picker                 | Compact one-click declaration chooser (also via gutter arrow)                                                                               |
+| **Quick Definition** (<kbd>Alt</kbd>+<kbd>Space</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>)                | Jumps away to the definition               | Peeks at the definition in a popup without moving your cursor                                                                               |
+| **Find Tool Window** (optional)                                                                                       | New multibuffer tab every time             | Reusable right-hand pane (`adjacent_pane`)                                                                                                  |
+| **Recent Locations** (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>)   | Recent files only                          | Recently visited or edited code spots with live preview                                                                                     |
+| **Paste from History** (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>) | System clipboard only                      | Searchable last 50 copies & cuts with preview                                                                                               |
+| **Git Hunk Popover & Selection History**                                                                              | Inline diff expansion; file history only   | Floating hunk popover with rollback/copy + `Show History for Selection`                                                                     |
+| **JetBrains Gutter**                                                                                                  | Separate breakpoint column; no impl arrows | Breakpoints on line numbers + tinted lines, git bar next to code, impl arrows                                                               |
+| **Run Anything & Bookmarks**                                                                                          | Different bindings                         | Double <kbd>Ctrl</kbd> for tasks; <kbd>F3</kbd> / <kbd>Alt</kbd>+<kbd>F3</kbd> / <kbd>Cmd</kbd>+<kbd>F3</kbd> (<kbd>F11</kbd> on Linux/Win) |
+| **Side-by-Side Install**                                                                                              | —                                          | Isolated `Zedi.app`, `~/.config/zedi`, `zedi` CLI, and `zedi://` links                                                                      |
 
 ## What Zedi adds
 
@@ -79,6 +77,16 @@ Press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> on macOS (<kbd>Ctrl</kbd>+<kb
 
 Zedi keeps its own app name (`Zedi`), config and data directories (`~/.config/zedi` and `~/Library/Application Support/Zedi` on macOS, with matching `zedi` / `Zedi` paths on Linux and Windows), `zedi` CLI, and `zedi://` links. On macOS it installs as its own `/Applications/Zedi.app` (`dev.zedi.Zedi`). Auto-update is off (an official update would overwrite Zedi with stock Zed), and telemetry is off.
 
+## Download
+
+Every week, after syncing with upstream Zed, a new build for Apple silicon Macs is published to [Releases](https://github.com/mor9x/zedi/releases/latest). Download `Zedi-<version>-<date>-macos-aarch64.zip`, unzip it, and move `Zedi.app` to `/Applications`. The app isn't notarized, so clear the quarantine flag once before opening it:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Zedi.app
+```
+
+Zedi doesn't update itself. To update, download a newer release.
+
 ## Build & Install
 
 **macOS (app bundle):** Install [Zed's macOS build prerequisites](./docs/src/development/macos.md), then run:
@@ -105,11 +113,11 @@ Everything above is on out of the box. Override anything in `~/.config/zedi/sett
 
 ```jsonc
 {
-  "base_keymap": "JetBrains",             // includes double-Shift, Quick Definition, Recent Locations, Paste from History, etc.
-  "lsp_results_location": "popup",        // "adjacent_pane", "picker", or "multi_buffer"
-  "code_lens": "on",                      // "off" or "menu"
-  "gutter": { "jetbrains_layout": true },
-  "git": { "hunk_popup": true }
+    "base_keymap": "JetBrains", // includes double-Shift, Quick Definition, Recent Locations, Paste from History, etc.
+    "lsp_results_location": "popup", // "adjacent_pane", "picker", or "multi_buffer"
+    "code_lens": "on", // "off" or "menu"
+    "gutter": { "jetbrains_layout": true },
+    "git": { "hunk_popup": true },
 }
 ```
 
@@ -119,15 +127,15 @@ Bringing your `~/.config/zed/settings.json` over? Copy it to `~/.config/zedi/set
 
 ## Staying Close to Zed
 
-Zedi keeps its diff small and regularly rebased onto upstream `zed/main`.
+Zedi keeps its diff small. Every day, the [`zedi_release.yml`](.github/workflows/zedi_release.yml) workflow merges upstream `zed/main` into `main`, like GitHub's **Sync fork** button. Every week, it also publishes a release.
 
 <details>
-<summary>Rebasing onto upstream</summary>
+<summary>Merging upstream by hand (for example, to resolve conflicts)</summary>
 
 ```bash
 git remote add zed https://github.com/zed-industries/zed.git
 git fetch zed
-git rebase zed/main
+git merge zed/main
 ```
 
 </details>

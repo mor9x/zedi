@@ -53,8 +53,14 @@ jobs:
           # Same as the "Sync fork" button: fast-forwards, or creates a merge
           # commit when main has Zedi's own commits.
           if ! result=$(gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq '"\(.merge_type): \(.message)"' 2>&1); then
-            echo "::error::Couldn't sync with upstream. HTTP 409 means upstream conflicts with Zedi's changes: merge zed/main locally, resolve the conflicts and push."
             echo "$result"
+            case "$result" in
+              *"HTTP 401"*) hint="ZEDI_SYNC_TOKEN isn't a valid token, or it has expired. Generate a new token and update the secret." ;;
+              *"HTTP 403"* | *"HTTP 404"*) hint="ZEDI_SYNC_TOKEN can't write to this repository. Give it read and write access to Contents and Workflows." ;;
+              *"HTTP 409"*) hint="Upstream conflicts with Zedi's changes. Merge zed/main locally, resolve the conflicts and push." ;;
+              *) hint="See GitHub's response above." ;;
+            esac
+            echo "::error::Couldn't sync with upstream. $hint"
             exit 1
           fi
           echo "$result"

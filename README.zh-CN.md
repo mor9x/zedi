@@ -77,6 +77,16 @@ Zedi 默认开启 `"lsp_results_location": "popup"` 和 `"code_lens": "on"`，�
 
 Zedi 使用独立的应用名（`Zedi`）、配置与数据目录（macOS 下为 `~/.config/zedi` 与 `~/Library/Application Support/Zedi`，Linux / Windows 下为对应的 `zedi` / `Zedi` 目录）、`zedi` 命令和 `zedi://` 协议；在 macOS 上也装成独立的 `/Applications/Zedi.app`（`dev.zedi.Zedi`），不碰你原来的 Zed。自动更新默认关闭（不然更新一下就把 Zedi 覆盖回原版 Zed 了），遥测也默认关闭。
 
+## 下载
+
+每周和上游 Zed 同步之后，会自动编译一版给 Apple 芯片 Mac 用的 Zedi，发布在 [Releases](https://github.com/mor9x/zedi/releases/latest)。下载 `Zedi-<版本>-<日期>-macos-aarch64.zip`，解压后把 `Zedi.app` 放进 `/Applications`。这个包没有经过苹果公证，第一次打开前先去掉隔离标记：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Zedi.app
+```
+
+Zedi 不会自动更新，想更新就重新下载新版本。
+
 ## 编译与安装
 
 **macOS（打包安装 `Zedi.app`）：** 先按 [Building Zed for macOS](./docs/src/development/macos.md) 装好依赖，然后执行：
@@ -117,15 +127,15 @@ cargo build --release --bin zedi
 
 ## 跟进上游 Zed
 
-改动刻意压得很小，定期基于上游 `zed/main` 做 rebase。
+改动刻意压得很小。[`zedi_release.yml`](.github/workflows/zedi_release.yml) 这个 workflow 每天会把上游 `zed/main` 合并进 `main`，效果和 GitHub 上的 **Sync fork** 按钮一样；每周还会发布一个新版本。
 
 <details>
-<summary>Rebase 到上游</summary>
+<summary>手动合并上游（比如需要解决冲突时）</summary>
 
 ```bash
 git remote add zed https://github.com/zed-industries/zed.git
 git fetch zed
-git rebase zed/main
+git merge zed/main
 ```
 
 </details>
