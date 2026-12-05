@@ -4868,6 +4868,10 @@ impl EditorElement {
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
         cx: &mut App,
     ) {
+        if display_hunks.is_empty() {
+            return;
+        }
+
         let colors = cx.theme().colors();
 
         let visible_start =
@@ -9635,7 +9639,6 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
-                    let indent_guides_for_spacers = indent_guides.clone();
 
                     let blocks = (!is_minimap)
                         .then(|| {
@@ -9657,7 +9660,7 @@ impl Element for EditorElement {
                                     &latest_selection_anchors,
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
-                                    &indent_guides_for_spacers,
+                                    &indent_guides,
                                     window,
                                     cx,
                                 )
